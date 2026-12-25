@@ -1,14 +1,77 @@
 //! SigmaOS-cloud-init — thin CLI entry point.
 //!
-//! The library lives in `src/lib.rs`; this binary only wires argv/stdout.
+//! `sigmaos-cloud-init init <seed-dir> [--apply] [--json] [--state-dir DIR]`
+//! Dry-run is the default: without `--apply` the engine only prints the plan.
 
-use sigmaos_cloud_init_lib::{Component, ComponentLifecycle};
+use sigmaos_cloud_init_lib::{plan_json, plan_text, CloudInit, SysRunner};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-fn main() {
-    let mut component = Component::new();
-    if let Err(e) = component.init().and_then(|_| component.run()) {
-        eprintln!("SigmaOS-cloud-init: {e}");
-        std::process::exit(1);
+const DEFAULT_STATE_DIR: &str = "/var/lib/sigmaos-cloud-init";
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: sigmaos-cloud-init init <seed-dir> [--apply] [--json] [--state-dir DIR]\n\
+         \n\
+         Probes <seed-dir> as a NoCloud datasource (user-data/meta-data),\n\
+         plans the cloud-config modules, and applies them only with --apply."
+    );
+    std::process::exit(2);
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) != Some("init") {
+        usage();
     }
-    println!("SigmaOS-cloud-init: ok");
+    let mut seed: Option<PathBuf> = None;
+    let mut apply = false;
+    let mut json = false;
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--apply" => apply = true,
+            "--json" => json = true,
+            "--state-dir" => {
+                i += 1;
+                state_dir = PathBuf::from(args.get(i).unwrap_or_else(|| usage()));
+            }
+            s if s.starts_with("--") => usage(),
+            s => {
+                if seed.is_some() {
+                    usage();
+                }
+                seed = Some(PathBuf::from(s));
+            }
+        }
+        i += 1;
+    }
+    let Some(seed) = seed else { usage() };
+
+    let mut runner = SysRunner;
+    let mut ci = CloudInit::new(&mut runner, state_dir);
+    match ci.run_seed(&seed, apply) {
+        Ok(reports) => {
+            if json {
+                match plan_json(&reports) {
+                    Ok(j) => println!("{j}"),
+                    Err(e) => {
+                        eprintln!("sigmaos-cloud-init: json error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                print!("{}", plan_text(&reports));
+                if !apply {
+                    eprintln!("dry-run: re-run with --apply to execute");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sigmaos-cloud-init: {e}");
+            ExitCode::from(1)
+        }
+    }
 }

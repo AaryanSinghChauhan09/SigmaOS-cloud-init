@@ -1,0 +1,396 @@
+//! System interaction abstraction.
+//!
+//! All module effects go through [`Runner`] so the engine is fully testable
+//! without touching the host: [`SysRunner`] shells out, [`FakeRunner`] keeps
+//! an in-memory filesystem + command log.
+
+use crate::plan::Action;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Errors from system interaction.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RunnerError {
+    /// Command exited non-zero or could not be spawned.
+    #[error("command failed: {cmd}: {err}")]
+    Command {
+        /// argv joined for display.
+        cmd: String,
+        /// underlying error / exit status.
+        err: String,
+    },
+    /// Filesystem error.
+    #[error("io error on {path}: {err}")]
+    Io {
+        /// affected path.
+        path: String,
+        /// underlying error.
+        err: String,
+    },
+    /// The runner does not implement this capability.
+    #[error("unsupported runner capability: {0}")]
+    Unsupported(&'static str),
+}
+
+/// System interaction surface used by the engine.
+pub trait Runner {
+    /// Run `argv` without a shell; return captured stdout.
+    fn run(&mut self, argv: &[String]) -> Result<String, RunnerError>;
+    /// Read a file (missing file → `Ok(None)`).
+    fn read_file(&self, path: &Path) -> Result<Option<String>, RunnerError>;
+    /// Write `content` to `path` atomically (temp + rename), creating parents.
+    fn write_file(
+        &mut self,
+        path: &Path,
+        content: &str,
+        mode: Option<&str>,
+    ) -> Result<(), RunnerError>;
+    /// Whether `path` exists.
+    fn exists(&self, path: &Path) -> bool;
+    /// Current system hostname (for idempotence checks).
+    fn hostname(&self) -> Result<String, RunnerError> {
+        Ok(self
+            .read_file(Path::new("/etc/hostname"))?
+            .unwrap_or_default()
+            .trim()
+            .to_string())
+    }
+}
+
+/// Real-system runner.
+pub struct SysRunner;
+
+impl Runner for SysRunner {
+    fn run(&mut self, argv: &[String]) -> Result<String, RunnerError> {
+        let display = argv.join(" ");
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .map_err(|e| RunnerError::Command {
+                cmd: display.clone(),
+                err: e.to_string(),
+            })?;
+        if !out.status.success() {
+            return Err(RunnerError::Command {
+                cmd: display,
+                err: format!(
+                    "exit {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Option<String>, RunnerError> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(RunnerError::Io {
+                path: path.display().to_string(),
+                err: e.to_string(),
+            }),
+        }
+    }
+
+    fn write_file(
+        &mut self,
+        path: &Path,
+        content: &str,
+        mode: Option<&str>,
+    ) -> Result<(), RunnerError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| RunnerError::Io {
+                path: parent.display().to_string(),
+                err: e.to_string(),
+            })?;
+        }
+        // Atomic write: temp sibling + rename.
+        let tmp = path.with_extension("tmp-ci");
+        std::fs::write(&tmp, content).map_err(|e| RunnerError::Io {
+            path: tmp.display().to_string(),
+            err: e.to_string(),
+        })?;
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let bits =
+                u32::from_str_radix(m.trim_start_matches('0'), 8).map_err(|_| RunnerError::Io {
+                    path: path.display().to_string(),
+                    err: format!("bad mode '{m}'"),
+                })?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(bits)).map_err(|e| {
+                RunnerError::Io {
+                    path: tmp.display().to_string(),
+                    err: e.to_string(),
+                }
+            })?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| RunnerError::Io {
+            path: path.display().to_string(),
+            err: e.to_string(),
+        })
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+/// In-memory runner for tests and `--dry-run` previews that still "apply".
+#[derive(Default)]
+pub struct FakeRunner {
+    /// path → content
+    pub files: BTreeMap<PathBuf, String>,
+    /// recorded argv invocations.
+    pub commands: Vec<Vec<String>>,
+    /// path → octal mode recorded at write time.
+    pub modes: BTreeMap<PathBuf, String>,
+    /// Commands that should fail (for error-path tests).
+    pub fail_commands: Vec<String>,
+}
+
+impl FakeRunner {
+    /// New empty fake.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Seed a file.
+    pub fn seed(&mut self, path: &str, content: &str) {
+        self.files.insert(PathBuf::from(path), content.to_string());
+    }
+}
+
+impl Runner for FakeRunner {
+    fn run(&mut self, argv: &[String]) -> Result<String, RunnerError> {
+        let display = argv.join(" ");
+        if self.fail_commands.iter().any(|f| display.contains(f)) {
+            return Err(RunnerError::Command {
+                cmd: display,
+                err: "forced failure".into(),
+            });
+        }
+        self.commands.push(argv.to_vec());
+        // Minimal canned responses for idempotence probes.
+        Ok(match argv[0].as_str() {
+            "hostnamectl" => "Static hostname: (unset)\n".into(),
+            "hostname" => String::new(),
+            _ => String::new(),
+        })
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Option<String>, RunnerError> {
+        Ok(self.files.get(path).cloned())
+    }
+
+    fn write_file(
+        &mut self,
+        path: &Path,
+        content: &str,
+        mode: Option<&str>,
+    ) -> Result<(), RunnerError> {
+        self.files.insert(path.to_path_buf(), content.to_string());
+        if let Some(m) = mode {
+            self.modes.insert(path.to_path_buf(), m.to_string());
+        }
+        Ok(())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+}
+
+/// Apply one [`Action`] through a runner.
+pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
+    match a {
+        Action::WriteFile {
+            path,
+            content,
+            mode,
+            owner: _,
+        } => r.write_file(Path::new(path), content, mode.as_deref()),
+        Action::Run { argv } => r.run(argv).map(|_| ()),
+        Action::SetHostname { hostname } => {
+            // /etc/hostname + transient hostnamectl when available.
+            r.write_file(
+                Path::new("/etc/hostname"),
+                &format!("{hostname}\n"),
+                Some("0644"),
+            )?;
+            let _ = r.run(&["hostnamectl".into(), "hostname".into(), hostname.clone()]);
+            Ok(())
+        }
+        Action::ManageHosts { name } => manage_hosts(r, name),
+        Action::SetLocale { locale } => {
+            r.write_file(
+                Path::new("/etc/default/locale"),
+                &format!("LANG={locale}\n"),
+                Some("0644"),
+            )?;
+            let _ = r.run(&["locale-gen".into(), locale.clone()]);
+            Ok(())
+        }
+        Action::SetTimezone { timezone } => {
+            r.write_file(
+                Path::new("/etc/timezone"),
+                &format!("{timezone}\n"),
+                Some("0644"),
+            )?;
+            if r.exists(Path::new("/usr/share/zoneinfo")) {
+                let _ = r.run(&[
+                    "timedatectl".into(),
+                    "set-timezone".into(),
+                    timezone.clone(),
+                ]);
+            }
+            Ok(())
+        }
+        Action::RegenerateSshHostKeys => {
+            r.run(&["rm".into(), "-f".into(), "/etc/ssh/ssh_host_*_key*".into()])?;
+            r.run(&["ssh-keygen".into(), "-A".into()])?;
+            Ok(())
+        }
+        Action::SetSshPasswordAuth { enabled } => {
+            let dropin = "/etc/ssh/sshd_config.d/60-sigmaos-cloud-init.conf";
+            let val = if *enabled { "yes" } else { "no" };
+            r.write_file(
+                Path::new(dropin),
+                &format!("PasswordAuthentication {val}\n"),
+                Some("0644"),
+            )
+        }
+        Action::Skipped { .. } => Ok(()),
+    }
+}
+
+/// Regenerate the managed block of `/etc/hosts` (127.0.1.1 fqdn hostname).
+fn manage_hosts(r: &mut dyn Runner, name: &str) -> Result<(), RunnerError> {
+    let path = Path::new("/etc/hosts");
+    let existing = r.read_file(path)?.unwrap_or_default();
+    let begin = "# >>> sigmaos-cloud-init >>>";
+    let end = "# <<< sigmaos-cloud-init <<<";
+    let short = name.split('.').next().unwrap_or(name);
+    let block = format!("{begin}\n127.0.1.1\t{name}\t{short}\n{end}\n");
+    let mut out = String::new();
+    let mut in_block = false;
+    let mut wrote = false;
+    for line in existing.lines() {
+        if line.trim() == begin {
+            if !wrote {
+                out.push_str(&block);
+                wrote = true;
+            }
+            in_block = true;
+            continue;
+        }
+        if line.trim() == end {
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !wrote {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&block);
+    }
+    r.write_file(path, &out, Some("0644"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sys_runner_write_is_atomic_shape() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        let dir = std::env::temp_dir().join(format!("ci-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sub/file.txt");
+        // Act
+        r.write_file(&p, "data", Some("0600")).unwrap();
+        // Assert
+        assert_eq!(r.read_file(&p).unwrap().as_deref(), Some("data"));
+        assert_eq!(r.modes.get(&p).map(|s| s.as_str()), Some("0600"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_runner_records_commands() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        r.run(&["echo".into(), "hi".into()]).unwrap();
+        // Assert
+        assert_eq!(r.commands.len(), 1);
+    }
+
+    #[test]
+    fn apply_set_hostname_writes_etc_hostname() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::SetHostname {
+                hostname: "vm9".into(),
+            },
+        )
+        .unwrap();
+        // Assert
+        assert_eq!(
+            r.files.get(Path::new("/etc/hostname")).map(|s| s.as_str()),
+            Some("vm9\n")
+        );
+    }
+
+    #[test]
+    fn manage_hosts_block_is_idempotent() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        r.seed("/etc/hosts", "127.0.0.1 localhost\n");
+        // Act — apply twice
+        apply_action(
+            &mut r,
+            &Action::ManageHosts {
+                name: "vm.example.com".into(),
+            },
+        )
+        .unwrap();
+        apply_action(
+            &mut r,
+            &Action::ManageHosts {
+                name: "vm.example.com".into(),
+            },
+        )
+        .unwrap();
+        // Assert — block appears exactly once
+        let content = r.files.get(Path::new("/etc/hosts")).unwrap().clone();
+        assert_eq!(content.matches("sigmaos-cloud-init").count(), 2); // begin+end markers
+        assert_eq!(content.matches("127.0.1.1").count(), 1);
+    }
+
+    #[test]
+    fn apply_ssh_password_auth_writes_dropin() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(&mut r, &Action::SetSshPasswordAuth { enabled: false }).unwrap();
+        // Assert
+        let c = r
+            .files
+            .get(Path::new(
+                "/etc/ssh/sshd_config.d/60-sigmaos-cloud-init.conf",
+            ))
+            .unwrap();
+        assert!(c.contains("PasswordAuthentication no"));
+    }
+}

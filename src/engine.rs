@@ -1,0 +1,559 @@
+//! cloud-init engine — turns a [`CloudConfig`] into per-module [`ModuleReport`]s
+//! and applies them through a [`Runner`].
+//!
+//! Frequency semantics (cloud-init compatible):
+//! - `bootcmd` runs **per boot** (every invocation).
+//! - All other modules run **per instance** — once per `instance-id`, tracked
+//!   by marker files under the state directory.
+
+use crate::datasource::instance_id as ds_instance_id;
+use crate::datasource::DataSource;
+use crate::plan::{Action, ModuleReport};
+use crate::runner::{apply_action, Runner, RunnerError};
+use crate::userdata::{CloudConfig, UserConfig};
+use base64::Engine as _;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// Errors from the engine.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EngineError {
+    /// Runner failure during apply.
+    #[error("apply failed in module '{module}': {err}")]
+    Apply {
+        /// module being applied.
+        module: String,
+        /// underlying runner error.
+        err: RunnerError,
+    },
+    /// State directory could not be written.
+    #[error("state error: {0}")]
+    State(String),
+    /// base64 payload could not be decoded.
+    #[error("bad base64 in write_files entry '{path}': {err}")]
+    B64 {
+        /// target path.
+        path: String,
+        /// decode error.
+        err: String,
+    },
+}
+
+/// The cloud-init engine.
+pub struct Engine<'a> {
+    runner: &'a mut dyn Runner,
+    /// Per-instance state root (default `/var/lib/sigmaos-cloud-init`).
+    pub state_dir: PathBuf,
+    /// Instance id for per-instance semantics.
+    pub instance_id: String,
+}
+
+impl<'a> Engine<'a> {
+    /// New engine over `runner` with the given state dir + instance id.
+    pub fn new(runner: &'a mut dyn Runner, state_dir: PathBuf, instance_id: String) -> Self {
+        Self {
+            runner,
+            state_dir,
+            instance_id,
+        }
+    }
+
+    /// Convenience constructor from a datasource.
+    pub fn for_datasource(runner: &'a mut dyn Runner, ds: &DataSource, state_dir: PathBuf) -> Self {
+        Self::new(runner, state_dir, ds_instance_id(ds))
+    }
+
+    fn module_marker(&self, module: &str) -> PathBuf {
+        self.state_dir
+            .join("instances")
+            .join(&self.instance_id)
+            .join(module)
+    }
+
+    fn already_ran(&self, module: &str) -> bool {
+        self.module_marker(module).exists()
+    }
+
+    fn mark_ran(&self, module: &str) -> Result<(), EngineError> {
+        let p = self.module_marker(module);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| EngineError::State(e.to_string()))?;
+        }
+        std::fs::write(&p, b"").map_err(|e| EngineError::State(e.to_string()))
+    }
+
+    /// Build the module plan without executing anything.
+    pub fn plan(&mut self, cfg: &CloudConfig) -> Result<Vec<ModuleReport>, EngineError> {
+        let mut reports = Vec::new();
+        // Per-boot module first.
+        reports.push(self.bootcmd_report(cfg));
+        for (name, actions, note) in self.instance_modules(cfg)? {
+            let ran = self.already_ran(name);
+            reports.push(ModuleReport {
+                module: name.to_string(),
+                actions: if ran { Vec::new() } else { actions },
+                skipped_per_instance: ran,
+                note,
+            });
+        }
+        Ok(reports)
+    }
+
+    /// Apply the plan. Per-instance modules already marked are skipped;
+    /// each module is marked only after all its actions succeed.
+    pub fn apply(&mut self, cfg: &CloudConfig) -> Result<Vec<ModuleReport>, EngineError> {
+        let mut reports = self.plan(cfg)?;
+        // bootcmd always runs.
+        let boot = &mut reports[0];
+        if !boot.actions.is_empty() {
+            self.exec_actions("cc_bootcmd", &boot.actions.clone())?;
+        }
+        for report in reports.iter_mut().skip(1) {
+            if report.skipped_per_instance {
+                continue;
+            }
+            let module = report.module.clone();
+            let actions = report.actions.clone();
+            self.exec_actions(&module, &actions)?;
+            self.mark_ran(&module)?;
+            report.note = Some("applied".into());
+        }
+        Ok(reports)
+    }
+
+    fn exec_actions(&mut self, module: &str, actions: &[Action]) -> Result<(), EngineError> {
+        for a in actions {
+            apply_action(self.runner, a).map_err(|err| EngineError::Apply {
+                module: module.to_string(),
+                err,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn bootcmd_report(&mut self, cfg: &CloudConfig) -> ModuleReport {
+        ModuleReport {
+            module: "cc_bootcmd".into(),
+            actions: cfg
+                .bootcmd
+                .iter()
+                .map(|c| Action::Run {
+                    argv: c.argv.clone(),
+                })
+                .collect(),
+            skipped_per_instance: false,
+            note: Some("per-boot frequency".into()),
+        }
+    }
+
+    /// Ordered per-instance modules: (name, actions, note).
+    fn instance_modules(&mut self, cfg: &CloudConfig) -> Result<Vec<ModulePlan>, EngineError> {
+        let mut out: Vec<ModulePlan> = Vec::new();
+
+        // cc_set_hostname + hosts management
+        let mut host_actions = Vec::new();
+        if !cfg.preserve_hostname {
+            let name = cfg
+                .fqdn
+                .as_deref()
+                .or(cfg.hostname.as_deref())
+                .map(short_hostname);
+            if let Some(h) = name {
+                host_actions.push(Action::SetHostname {
+                    hostname: h.clone(),
+                });
+                if cfg.manage_etc_hosts.unwrap_or(true) {
+                    host_actions.push(Action::ManageHosts {
+                        name: cfg.fqdn.clone().unwrap_or_else(|| h.clone()),
+                    });
+                }
+            }
+        } else {
+            host_actions.push(Action::Skipped {
+                reason: "preserve_hostname is set".into(),
+            });
+        }
+        out.push(("cc_set_hostname", host_actions, None));
+
+        // cc_locale + timezone
+        let mut locale_actions = Vec::new();
+        if let Some(l) = &cfg.locale {
+            locale_actions.push(Action::SetLocale { locale: l.clone() });
+        }
+        if let Some(tz) = &cfg.timezone {
+            locale_actions.push(Action::SetTimezone {
+                timezone: tz.clone(),
+            });
+        }
+        out.push(("cc_locale", locale_actions, None));
+
+        // cc_users
+        out.push(("cc_users", self.user_actions(cfg), None));
+
+        // cc_ssh
+        let mut ssh_actions = Vec::new();
+        if cfg.ssh_deletekeys {
+            ssh_actions.push(Action::RegenerateSshHostKeys);
+        }
+        if let Some(pw) = cfg.ssh_pwauth {
+            ssh_actions.push(Action::SetSshPasswordAuth { enabled: pw });
+        }
+        out.push(("cc_ssh", ssh_actions, None));
+
+        // cc_package_update / cc_package_upgrade
+        let mut pkg_actions = Vec::new();
+        if cfg.package_update {
+            pkg_actions.push(Action::Run {
+                argv: vec!["apt-get".into(), "update".into()],
+            });
+        }
+        if cfg.package_upgrade {
+            pkg_actions.push(Action::Run {
+                argv: vec!["apt-get".into(), "-y".into(), "upgrade".into()],
+            });
+        }
+        let note = if cfg.package_reboot_if_required {
+            Some("package_reboot_if_required set — reboot decision left to caller".to_string())
+        } else {
+            None
+        };
+        out.push(("cc_package_update", pkg_actions, note));
+
+        // cc_write_files
+        out.push(("cc_write_files", self.write_file_actions(cfg)?, None));
+
+        // cc_runcmd
+        out.push((
+            "cc_runcmd",
+            cfg.runcmd
+                .iter()
+                .map(|c| Action::Run {
+                    argv: c.argv.clone(),
+                })
+                .collect(),
+            None,
+        ));
+
+        Ok(out)
+    }
+
+    fn user_actions(&mut self, cfg: &CloudConfig) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let mut seen = BTreeSet::new();
+        for u in &cfg.users {
+            if !u.active || u.name == "default" {
+                // cloud-init's implicit `default` user is handled by the
+                // distro; skip unless explicitly configured otherwise.
+                continue;
+            }
+            if !seen.insert(u.name.clone()) {
+                continue;
+            }
+            actions.extend(user_module_actions(u));
+        }
+        actions
+    }
+
+    fn write_file_actions(&mut self, cfg: &CloudConfig) -> Result<Vec<Action>, EngineError> {
+        let mut actions = Vec::new();
+        for f in &cfg.write_files {
+            if !f.path.starts_with('/') {
+                // cloud-init requires absolute paths; skip unsafe entries.
+                actions.push(Action::Skipped {
+                    reason: format!("write_files path '{}' is not absolute", f.path),
+                });
+                continue;
+            }
+            let content = match f.encoding.as_deref() {
+                Some("b64") | Some("base64") => base64::engine::general_purpose::STANDARD
+                    .decode(f.content.trim())
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                    .map_err(|e| EngineError::B64 {
+                        path: f.path.clone(),
+                        err: e.to_string(),
+                    })?,
+                _ => f.content.clone(),
+            };
+            actions.push(Action::WriteFile {
+                path: f.path.clone(),
+                content,
+                mode: f.permissions.clone(),
+                owner: f.owner.clone(),
+            });
+        }
+        Ok(actions)
+    }
+}
+
+/// One planned per-instance module: name, actions, optional note.
+type ModulePlan = (&'static str, Vec<Action>, Option<String>);
+
+/// Reduce an fqdn/hostname to its short form for `/etc/hostname`.
+fn short_hostname(name: &str) -> String {
+    name.split('.').next().unwrap_or(name).to_string()
+}
+
+/// Build the action list for one user entry (cloud-init `cc_users_groups`
+/// semantics, Debian useradd/usermod backend).
+fn user_module_actions(u: &UserConfig) -> Vec<Action> {
+    let mut a = Vec::new();
+    let mut argv = vec!["useradd".into()];
+    argv.push("--create-home".into());
+    if let Some(sh) = &u.shell {
+        argv.push("--shell".into());
+        argv.push(sh.clone());
+    }
+    if let Some(g) = &u.group {
+        argv.push("--gid".into());
+        argv.push(g.clone());
+    }
+    if let Some(uid) = u.uid {
+        argv.push("--uid".into());
+        argv.push(uid.to_string());
+    }
+    if let Some(gecos) = &u.gecos {
+        argv.push("--comment".into());
+        argv.push(gecos.clone());
+    }
+    if let Some(home) = &u.homedir {
+        argv.push("--home-dir".into());
+        argv.push(home.clone());
+    }
+    argv.push(u.name.clone());
+    a.push(Action::Run { argv });
+
+    if !u.groups.is_empty() {
+        let mut gargv = vec!["usermod".into(), "--append".into(), "--groups".into()];
+        gargv.push(u.groups.join(","));
+        gargv.push(u.name.clone());
+        a.push(Action::Run { argv: gargv });
+    }
+    if u.lock_passwd {
+        a.push(Action::Run {
+            argv: vec!["usermod".into(), "--lock".into(), u.name.clone()],
+        });
+    }
+    if let Some(rule) = &u.sudo {
+        let home = u
+            .homedir
+            .clone()
+            .unwrap_or_else(|| format!("/home/{}", u.name));
+        let _ = home;
+        a.push(Action::WriteFile {
+            path: format!("/etc/sudoers.d/90-cloud-init-{name}", name = u.name),
+            content: format!("{} {}\n", u.name, rule),
+            mode: Some("0440".into()),
+            owner: Some("root:root".into()),
+        });
+    }
+    if !u.ssh_authorized_keys.is_empty() {
+        let home = u
+            .homedir
+            .clone()
+            .unwrap_or_else(|| format!("/home/{}", u.name));
+        a.push(Action::Run {
+            argv: vec![
+                "install".into(),
+                "-d".into(),
+                "-m".into(),
+                "0700".into(),
+                "-o".into(),
+                u.name.clone(),
+                "-g".into(),
+                u.group.clone().unwrap_or_else(|| u.name.clone()),
+                format!("{home}/.ssh"),
+            ],
+        });
+        a.push(Action::WriteFile {
+            path: format!("{home}/.ssh/authorized_keys"),
+            content: format!("{}\n", u.ssh_authorized_keys.join("\n")),
+            mode: Some("0600".into()),
+            owner: Some(format!(
+                "{}:{}",
+                u.name,
+                u.group.clone().unwrap_or_else(|| u.name.clone())
+            )),
+        });
+    }
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::FakeRunner;
+    use crate::userdata::parse_cloud_config;
+    use std::path::Path;
+
+    fn engine_with(tag: &str, files: &[(&str, &str)]) -> (FakeRunner, PathBuf, String) {
+        let mut r = crate::runner::FakeRunner::new();
+        for (p, c) in files {
+            r.seed(p, c);
+        }
+        let state = std::env::temp_dir().join(format!(
+            "ci-state-{}-{}-{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        (r, state, format!("iid-{tag}"))
+    }
+
+    #[test]
+    fn plan_covers_hostname_and_locale() {
+        // Arrange
+        let cfg = parse_cloud_config(
+            "#cloud-config\nfqdn: vm.example.com\nlocale: en_US.UTF-8\ntimezone: UTC\n",
+        )
+        .unwrap();
+        let (mut r, state, iid) = engine_with("t", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert
+        let host = reports
+            .iter()
+            .find(|r| r.module == "cc_set_hostname")
+            .unwrap();
+        assert!(host
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetHostname { hostname } if hostname == "vm")));
+        assert!(host
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::ManageHosts { .. })));
+        let loc = reports.iter().find(|r| r.module == "cc_locale").unwrap();
+        assert_eq!(loc.actions.len(), 2);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn preserve_hostname_skips() {
+        // Arrange
+        let cfg =
+            parse_cloud_config("#cloud-config\nhostname: x\npreserve_hostname: true\n").unwrap();
+        let (mut r, state, iid) = engine_with("t", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert
+        let host = reports
+            .iter()
+            .find(|r| r.module == "cc_set_hostname")
+            .unwrap();
+        assert!(host
+            .actions
+            .iter()
+            .all(|a| matches!(a, Action::Skipped { .. })));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn per_instance_modules_run_once() {
+        // Arrange
+        let cfg = parse_cloud_config("#cloud-config\nhostname: once\n").unwrap();
+        let (mut r, state, iid) = engine_with("t", &[]);
+        {
+            let mut e = Engine::new(&mut r, state.clone(), iid.clone());
+            e.apply(&cfg).unwrap();
+        }
+        // Act — second engine, same instance id
+        let mut e2 = Engine::new(&mut r, state.clone(), iid);
+        let reports = e2.plan(&cfg).unwrap();
+        // Assert
+        let host = reports
+            .iter()
+            .find(|r| r.module == "cc_set_hostname")
+            .unwrap();
+        assert!(host.skipped_per_instance);
+        // bootcmd still reports (per-boot)
+        assert!(!reports[0].skipped_per_instance);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn bootcmd_is_per_boot() {
+        // Arrange
+        let cfg = parse_cloud_config("#cloud-config\nbootcmd: [echo, boot]\n").unwrap();
+        let (mut r, state, iid) = engine_with("t", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        e.apply(&cfg).unwrap();
+        // Assert — ran twice
+        let boot_runs = r.commands.iter().filter(|c| c[0] == "echo").count();
+        assert_eq!(boot_runs, 2);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn user_module_emits_useradd_and_keys() {
+        // Arrange
+        let cfg = parse_cloud_config(
+            "#cloud-config\nusers:\n  - name: alice\n    ssh_authorized_keys: [ssh-ed25519 AAAA]\n    sudo: ALL=(ALL) NOPASSWD:ALL\n",
+        )
+        .unwrap();
+        let (mut r, state, iid) = engine_with("t", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert
+        let cmds: Vec<String> = r.commands.iter().map(|c| c.join(" ")).collect();
+        assert!(cmds
+            .iter()
+            .any(|c| c.starts_with("useradd") && c.contains("alice")));
+        assert!(cmds.iter().any(|c| c.starts_with("usermod --lock alice")));
+        let keys = r
+            .files
+            .get(Path::new("/home/alice/.ssh/authorized_keys"))
+            .unwrap();
+        assert!(keys.contains("ssh-ed25519 AAAA"));
+        let sudoers = r
+            .files
+            .get(Path::new("/etc/sudoers.d/90-cloud-init-alice"))
+            .unwrap();
+        assert!(sudoers.contains("alice ALL=(ALL) NOPASSWD:ALL"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn write_files_b64_decodes() {
+        // Arrange — "aGk=" = "hi"
+        let cfg = parse_cloud_config(
+            "#cloud-config\nwrite_files:\n  - path: /etc/x\n    encoding: b64\n    content: aGk=\n",
+        )
+        .unwrap();
+        let (mut r, state, iid) = engine_with("t", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert
+        assert_eq!(
+            r.files.get(Path::new("/etc/x")).map(|s| s.as_str()),
+            Some("hi")
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn bad_b64_is_error() {
+        // Arrange
+        let cfg = parse_cloud_config(
+            "#cloud-config\nwrite_files:\n  - path: /etc/x\n    encoding: b64\n    content: '!!!'\n",
+        )
+        .unwrap();
+        let (mut r, state, iid) = engine_with("t", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let res = e.apply(&cfg);
+        // Assert
+        assert!(res.is_err());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}

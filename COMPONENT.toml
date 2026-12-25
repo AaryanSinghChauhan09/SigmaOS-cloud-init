@@ -1,17 +1,17 @@
 [component]
 name = "SigmaOS-cloud-init"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS SigmaOS-cloud-init component"
+description = "First-boot cloud provisioning — NoCloud datasource, cloud-config modules, per-instance semantics"
 upstream = []
 
 [contract]
-provides = ["component"]
-depends_on = []
+provides = ["cloud-init", "cloud-config", "nocloud", "first-boot-provisioning"]
+depends_on = ["SigmaOS-system"]
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Implemented"
+test_evidence = "cargo test --offline: 28 lib + 5 integration tests green; fmt/clippy clean; CLI dry-run verified"
+next_milestone = "Additional datasources (ConfigDrive, OpenNebula), network-config, additional cc_* modules"
