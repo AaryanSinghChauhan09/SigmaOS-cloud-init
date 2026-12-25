@@ -9,7 +9,7 @@ upstream = []
 
 [contract]
 provides = ["cloud-init", "cloud-config", "nocloud", "first-boot-provisioning"]
-depends_on = ["SigmaOS-system"]
+depends_on = []
 
 [maturity]
 status = "Implemented"
