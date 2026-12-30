@@ -9,18 +9,30 @@ use std::process::ExitCode;
 
 const DEFAULT_STATE_DIR: &str = "/var/lib/sigmaos-cloud-init";
 
+const USAGE: &str =
+    "usage: sigmaos-cloud-init init <seed-dir> [--apply] [--json] [--state-dir DIR]\n\
+     \n\
+     Probes <seed-dir> as a NoCloud datasource (user-data/meta-data),\n\
+     plans the cloud-config modules, and applies them only with --apply.";
+
 fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-cloud-init init <seed-dir> [--apply] [--json] [--state-dir DIR]\n\
-         \n\
-         Probes <seed-dir> as a NoCloud datasource (user-data/meta-data),\n\
-         plans the cloud-config modules, and applies them only with --apply."
-    );
+    eprintln!("{USAGE}");
     std::process::exit(2);
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("-h") | Some("--help") | Some("help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Some("-V") | Some("--version") => {
+            println!("sigmaos-cloud-init {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     if args.first().map(|s| s.as_str()) != Some("init") {
         usage();
     }
