@@ -75,7 +75,9 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: cloud-init compatible instance bootstrap
- sigmaos-cloud-init consumes NoCloud-style seed directories and applies declarative first-boot configuration for SigmaOS cloud and VM images.
+ sigmaos-cloud-init consumes NoCloud-style seed directories and
+ applies declarative first-boot configuration for SigmaOS cloud and
+ VM images.
 CTL
 
 
