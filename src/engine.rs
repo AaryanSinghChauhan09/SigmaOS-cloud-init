@@ -309,6 +309,19 @@ impl<'a> Engine<'a> {
             .collect();
         out.push(("cc_wifi", wifi_actions, None));
 
+        // cc_bootconfig — ARM SBC boot parameters and device-tree overlays.
+        let bootconfig_actions: Vec<Action> = cfg
+            .bootconfig
+            .iter()
+            .map(|bc| Action::ConfigureBootConfig {
+                target: bc.target.clone(),
+                extra_args: bc.extra_args.clone(),
+                dt_overlays: bc.dt_overlays.clone(),
+                rpi_config: bc.rpi_config.clone(),
+            })
+            .collect();
+        out.push(("cc_bootconfig", bootconfig_actions, None));
+
         Ok(out)
     }
 
@@ -336,6 +349,17 @@ impl<'a> Engine<'a> {
                 // cloud-init requires absolute paths; skip unsafe entries.
                 actions.push(Action::Skipped {
                     reason: format!("write_files path '{}' is not absolute", f.path),
+                });
+                continue;
+            }
+            // Block path traversal: /etc/../../root/.ssh/authorized_keys is
+            // absolute but resolves outside /etc. Reject any path containing "..".
+            if std::path::Path::new(&f.path)
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            {
+                actions.push(Action::Skipped {
+                    reason: format!("write_files path '{}' contains '..' traversal", f.path),
                 });
                 continue;
             }
@@ -735,6 +759,153 @@ mod tests {
         let c = r.files.get(path).unwrap();
         assert!(c.contains("TestNet"));
         assert!(c.contains("secret"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_bootconfig_rpi_plan_produced() {
+        // Arrange
+        let cfg = parse_cloud_config(concat!(
+            "#cloud-config\n",
+            "bootconfig:\n",
+            "  target: rpi\n",
+            "  extra_args:\n",
+            "    - cgroup_enable=cpuset\n",
+            "    - cgroup_enable=memory\n",
+            "  dt_overlays:\n",
+            "    - dwc2\n",
+            "    - i2c-rtc,pcf85063\n",
+            "  rpi_config:\n",
+            "    - key: gpu_mem\n",
+            "      value: \"64\"\n",
+        ))
+        .unwrap();
+        let (mut r, state, iid) = engine_with("bc-rpi", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert — cc_bootconfig module produced ConfigureBootConfig action
+        let bc = reports
+            .iter()
+            .find(|r| r.module == "cc_bootconfig")
+            .unwrap();
+        assert_eq!(bc.actions.len(), 1);
+        assert!(matches!(
+            &bc.actions[0],
+            Action::ConfigureBootConfig { target, .. } if target == "rpi"
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_bootconfig_rpi_apply_writes_files() {
+        // Arrange
+        let cfg = parse_cloud_config(concat!(
+            "#cloud-config\n",
+            "bootconfig:\n",
+            "  target: rpi\n",
+            "  extra_args: [\"cgroup_enable=cpuset\"]\n",
+            "  dt_overlays: [\"dwc2\"]\n",
+            "  rpi_config:\n",
+            "    - key: gpu_mem\n",
+            "      value: \"64\"\n",
+        ))
+        .unwrap();
+        let (mut r, state, iid) = engine_with("bc-rpi-apply", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — cmdline.txt and config.txt written
+        let cmdline = r
+            .files
+            .get(Path::new("/boot/cmdline.txt"))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        assert!(
+            cmdline.contains("cgroup_enable=cpuset"),
+            "cmdline.txt missing arg: {cmdline}"
+        );
+        let config = r
+            .files
+            .get(Path::new("/boot/config.txt"))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        assert!(
+            config.contains("dtoverlay=dwc2"),
+            "config.txt missing overlay: {config}"
+        );
+        assert!(
+            config.contains("gpu_mem=64"),
+            "config.txt missing rpi_config: {config}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_bootconfig_extlinux_apply_writes_append() {
+        // Arrange
+        let cfg = parse_cloud_config(concat!(
+            "#cloud-config\n",
+            "bootconfig:\n",
+            "  target: extlinux\n",
+            "  extra_args: [\"console=ttyS0,115200\"]\n",
+            "  dt_overlays: [\"rockchip/rk3588s-orangepi5\"]\n",
+        ))
+        .unwrap();
+        let (mut r, state, iid) = engine_with("bc-extlinux", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert
+        let conf = r
+            .files
+            .get(Path::new("/boot/extlinux/extlinux.conf"))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        assert!(
+            conf.contains("console=ttyS0,115200"),
+            "extlinux.conf missing arg: {conf}"
+        );
+        assert!(
+            conf.contains("fdtoverlay=rockchip/rk3588s-orangepi5.dtbo"),
+            "extlinux.conf missing overlay: {conf}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_bootconfig_uboot_apply_writes_uenv() {
+        // Arrange
+        let cfg = parse_cloud_config(concat!(
+            "#cloud-config\n",
+            "bootconfig:\n",
+            "  target: uboot\n",
+            "  extra_args: [\"earlycon\"]\n",
+            "  dt_overlays: [\"sun50i-h616-opi-zero2w\"]\n",
+        ))
+        .unwrap();
+        let (mut r, state, iid) = engine_with("bc-uboot", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert
+        let uenv = r
+            .files
+            .get(Path::new("/boot/uEnv.txt"))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        assert!(
+            uenv.contains("fdtoverlays="),
+            "uEnv.txt missing fdtoverlays: {uenv}"
+        );
+        assert!(
+            uenv.contains("sun50i-h616-opi-zero2w.dtbo"),
+            "uEnv.txt missing overlay filename: {uenv}"
+        );
+        assert!(
+            uenv.contains("earlycon"),
+            "uEnv.txt missing extra arg: {uenv}"
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 }

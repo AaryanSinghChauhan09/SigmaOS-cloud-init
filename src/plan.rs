@@ -99,6 +99,24 @@ pub enum Action {
         /// wpa_supplicant network priority.
         priority: i32,
     },
+    /// Configure ARM SBC boot parameters and device-tree overlays.
+    ///
+    /// Targets:
+    /// - `rpi`: writes extra cmdline tokens to `/boot/cmdline.txt` and overlay
+    ///   lines to `/boot/config.txt` (Raspberry Pi firmware format).
+    /// - `extlinux`: appends APPEND token to `/boot/extlinux/extlinux.conf`.
+    /// - `uboot`: writes `fdtoverlays` + `setenv bootargs` to
+    ///   `/boot/uEnv.txt` (U-Boot env override).
+    ConfigureBootConfig {
+        /// Board/boot-loader target: `rpi`, `extlinux`, or `uboot`.
+        target: String,
+        /// Extra kernel cmdline tokens to append (may be empty).
+        extra_args: Vec<String>,
+        /// Device-tree overlay names to enable (may be empty).
+        dt_overlays: Vec<String>,
+        /// Extra key=value params for Raspberry Pi `/boot/config.txt`.
+        rpi_config: Vec<(String, String)>,
+    },
     /// Skip marker: module intentionally did nothing.
     Skipped {
         /// Reason.
@@ -159,6 +177,16 @@ impl Action {
                 ssid,
                 if password.is_some() { "wpa2" } else { "open" },
                 hidden
+            ),
+            Action::ConfigureBootConfig {
+                target,
+                extra_args,
+                dt_overlays,
+                ..
+            } => format!(
+                "configure bootconfig target={target} args={} overlays={}",
+                extra_args.join(" "),
+                dt_overlays.join(",")
             ),
             Action::Skipped { reason } => format!("skip: {reason}"),
         }

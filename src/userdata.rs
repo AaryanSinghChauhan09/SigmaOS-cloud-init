@@ -121,6 +121,26 @@ pub struct WifiNetwork {
     /// Priority (higher = preferred). Default 0.
     pub priority: i32,
 }
+
+/// A `bootconfig:` entry — ARM SBC boot parameters and device-tree overlays.
+///
+/// Supports three target formats:
+/// - `rpi`: appends `extra_args` to `/boot/cmdline.txt`; writes overlay and
+///   param lines to `/boot/config.txt` (Raspberry Pi firmware format).
+/// - `extlinux`: appends APPEND tokens to `/boot/extlinux/extlinux.conf`.
+/// - `uboot`: writes `fdtoverlays` + `setenv bootargs` stanza to
+///   `/boot/uEnv.txt` (U-Boot environment override format).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootconfigEntry {
+    /// Boot-loader target: `rpi`, `extlinux`, or `uboot`.
+    pub target: String,
+    /// Extra kernel command-line tokens to append.
+    pub extra_args: Vec<String>,
+    /// Device-tree overlay names (without `.dtbo` suffix).
+    pub dt_overlays: Vec<String>,
+    /// Extra `key=value` params for Raspberry Pi `/boot/config.txt`.
+    pub rpi_config: Vec<(String, String)>,
+}
 /// Parsed `#cloud-config` document.
 #[derive(Debug, Clone, Default)]
 pub struct CloudConfig {
@@ -168,6 +188,8 @@ pub struct CloudConfig {
     pub resizefs: Option<ResizeFsConfig>,
     /// `final_message:` — banner logged after all modules run.
     pub final_message: Option<String>,
+    /// `bootconfig:` — ARM SBC boot parameters and device-tree overlay config.
+    pub bootconfig: Vec<BootconfigEntry>,
     /// Raw extra keys kept for forward compatibility reporting.
     pub extra_keys: Vec<String>,
 }
@@ -196,6 +218,7 @@ struct RawDoc {
     growpart: Option<serde_yaml::Value>,
     resizefs: Option<serde_yaml::Value>,
     final_message: Option<serde_yaml::Value>,
+    bootconfig: Option<serde_yaml::Value>,
     #[serde(flatten)]
     rest: BTreeMap<String, serde_yaml::Value>,
 }
@@ -691,6 +714,12 @@ pub fn parse_cloud_config(text: &str) -> Result<CloudConfig, UserDataError> {
     cfg.growpart = raw.growpart.as_ref().map(parse_growpart).transpose()?;
     cfg.resizefs = raw.resizefs.as_ref().map(parse_resizefs).transpose()?;
     cfg.final_message = raw.final_message.as_ref().map(yaml_to_string).transpose()?;
+    cfg.bootconfig = raw
+        .bootconfig
+        .as_ref()
+        .map(parse_bootconfig)
+        .transpose()?
+        .unwrap_or_default();
     cfg.extra_keys = raw.rest.keys().cloned().collect();
     Ok(cfg)
 }
@@ -699,6 +728,85 @@ pub fn parse_cloud_config(text: &str) -> Result<CloudConfig, UserDataError> {
 pub fn load_user_data(path: &Path) -> Result<CloudConfig, UserDataError> {
     let text = std::fs::read_to_string(path)?;
     parse_cloud_config(&text)
+}
+
+/// Parse a `bootconfig:` value — either a single mapping or a sequence of
+/// mappings (to allow multiple boot targets in one user-data).
+fn parse_bootconfig(v: &serde_yaml::Value) -> Result<Vec<BootconfigEntry>, UserDataError> {
+    match v {
+        serde_yaml::Value::Sequence(seq) => seq.iter().map(parse_single_bootconfig).collect(),
+        serde_yaml::Value::Mapping(_) => Ok(vec![parse_single_bootconfig(v)?]),
+        _ => Err(UserDataError::Field(
+            "bootconfig: expected mapping or sequence".into(),
+        )),
+    }
+}
+
+fn parse_single_bootconfig(v: &serde_yaml::Value) -> Result<BootconfigEntry, UserDataError> {
+    let map = match v {
+        serde_yaml::Value::Mapping(m) => m,
+        _ => {
+            return Err(UserDataError::Field(
+                "bootconfig entry must be a mapping".into(),
+            ))
+        }
+    };
+    let target = map
+        .get(serde_yaml::Value::String("target".into()))
+        .ok_or_else(|| UserDataError::Field("bootconfig: missing 'target' field".into()))
+        .and_then(yaml_to_string)?;
+    // Validate target value.
+    match target.as_str() {
+        "rpi" | "extlinux" | "uboot" => {}
+        other => {
+            return Err(UserDataError::Field(format!(
+                "bootconfig: unknown target '{other}'; expected rpi, extlinux, or uboot"
+            )))
+        }
+    }
+    let extra_args: Vec<String> = map
+        .get(serde_yaml::Value::String("extra_args".into()))
+        .map(|v| match v {
+            serde_yaml::Value::Sequence(s) => {
+                s.iter().filter_map(|x| yaml_to_string(x).ok()).collect()
+            }
+            _ => yaml_to_string(v).ok().map(|s| vec![s]).unwrap_or_default(),
+        })
+        .unwrap_or_default();
+    let dt_overlays: Vec<String> = map
+        .get(serde_yaml::Value::String("dt_overlays".into()))
+        .map(|v| match v {
+            serde_yaml::Value::Sequence(s) => {
+                s.iter().filter_map(|x| yaml_to_string(x).ok()).collect()
+            }
+            _ => yaml_to_string(v).ok().map(|s| vec![s]).unwrap_or_default(),
+        })
+        .unwrap_or_default();
+    // `rpi_config` is a sequence of `{key: ..., value: ...}` mappings.
+    let rpi_config: Vec<(String, String)> = map
+        .get(serde_yaml::Value::String("rpi_config".into()))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| {
+                    let m = item.as_mapping()?;
+                    let k = m
+                        .get(serde_yaml::Value::String("key".into()))
+                        .and_then(|v| yaml_to_string(v).ok())?;
+                    let val = m
+                        .get(serde_yaml::Value::String("value".into()))
+                        .and_then(|v| yaml_to_string(v).ok())?;
+                    Some((k, val))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(BootconfigEntry {
+        target,
+        extra_args,
+        dt_overlays,
+        rpi_config,
+    })
 }
 
 #[cfg(test)]
@@ -962,5 +1070,95 @@ wifi_networks:
         let res = parse_cloud_config(doc);
         // Assert
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn parses_bootconfig_rpi() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "bootconfig:\n",
+            "  target: rpi\n",
+            "  extra_args:\n",
+            "    - cgroup_enable=cpuset\n",
+            "    - cgroup_enable=memory\n",
+            "  dt_overlays:\n",
+            "    - dwc2\n",
+            "    - i2c-rtc,pcf85063\n",
+            "  rpi_config:\n",
+            "    - key: gpu_mem\n",
+            "      value: \"64\"\n",
+        );
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.bootconfig.len(), 1);
+        let bc = &cfg.bootconfig[0];
+        assert_eq!(bc.target, "rpi");
+        assert_eq!(
+            bc.extra_args,
+            vec!["cgroup_enable=cpuset", "cgroup_enable=memory"]
+        );
+        assert_eq!(bc.dt_overlays, vec!["dwc2", "i2c-rtc,pcf85063"]);
+        assert_eq!(
+            bc.rpi_config,
+            vec![("gpu_mem".to_string(), "64".to_string())]
+        );
+    }
+
+    #[test]
+    fn parses_bootconfig_extlinux() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "bootconfig:\n",
+            "  target: extlinux\n",
+            "  extra_args: [\"console=ttyS0,115200\"]\n",
+            "  dt_overlays: [\"rockchip/rk3588s\"]\n",
+        );
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.bootconfig[0].target, "extlinux");
+        assert_eq!(cfg.bootconfig[0].extra_args, vec!["console=ttyS0,115200"]);
+        assert_eq!(cfg.bootconfig[0].dt_overlays, vec!["rockchip/rk3588s"]);
+    }
+
+    #[test]
+    fn parses_bootconfig_uboot() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "bootconfig:\n",
+            "  target: uboot\n",
+            "  extra_args: [\"earlycon\"]\n",
+            "  dt_overlays: [\"sun50i-h616\"]\n",
+        );
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.bootconfig[0].target, "uboot");
+    }
+
+    #[test]
+    fn bootconfig_rejects_unknown_target() {
+        // Arrange
+        let doc = "#cloud-config\nbootconfig:\n  target: bios\n";
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("unknown target"));
+    }
+
+    #[test]
+    fn bootconfig_rejects_missing_target() {
+        // Arrange
+        let doc = "#cloud-config\nbootconfig:\n  extra_args: [\"foo\"]\n";
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("missing 'target'"));
     }
 }

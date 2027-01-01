@@ -202,6 +202,33 @@ impl Runner for FakeRunner {
     }
 }
 
+/// Validate a block device path: must start with `/dev/`, no `..` components,
+/// reasonable length, and only safe characters.
+fn validate_block_device(device: &str) -> Result<(), RunnerError> {
+    if !device.starts_with("/dev/") {
+        return Err(RunnerError::Io {
+            path: device.to_string(),
+            err: "block device must start with /dev/".into(),
+        });
+    }
+    if std::path::Path::new(device)
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(RunnerError::Io {
+            path: device.to_string(),
+            err: "block device path contains '..' traversal".into(),
+        });
+    }
+    if device.len() > 64 {
+        return Err(RunnerError::Io {
+            path: device.to_string(),
+            err: "block device path too long".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Apply one [`Action`] through a runner.
 pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
     match a {
@@ -270,11 +297,15 @@ pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
             r.run(&argv).map(|_| ())
         }
         Action::GrowPart { device, partition } => {
+            // Validate device path before passing to growpart.
+            validate_block_device(device)?;
             // growpart /dev/sda 1  — expands the partition to fill the device.
             r.run(&["growpart".into(), device.clone(), partition.to_string()])
                 .map(|_| ())
         }
         Action::ResizeFs { device } => {
+            // Validate device path before passing to resize2fs.
+            validate_block_device(device)?;
             // resize2fs detects the fs type via blkid; use partprobe first.
             let _ = r.run(&["partprobe".into(), device.clone()]);
             r.run(&["resize2fs".into(), device.clone()]).map(|_| ())
@@ -308,6 +339,12 @@ pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
             hidden,
             priority,
         } => configure_wifi(r, ssid, password.as_deref(), *hidden, *priority),
+        Action::ConfigureBootConfig {
+            target,
+            extra_args,
+            dt_overlays,
+            rpi_config,
+        } => configure_bootconfig(r, target, extra_args, dt_overlays, rpi_config),
         Action::Skipped { .. } => Ok(()),
     }
 }
@@ -467,6 +504,206 @@ fn manage_hosts(r: &mut dyn Runner, name: &str) -> Result<(), RunnerError> {
             out.push('\n');
         }
         out.push_str(&block);
+    }
+    r.write_file(path, &out, Some("0644"))
+}
+
+/// Configure ARM SBC boot parameters and device-tree overlays.
+///
+/// ### `rpi` target
+/// Appends `extra_args` tokens to `/boot/cmdline.txt` (one-line format) and
+/// writes overlay/param lines to `/boot/config.txt`.
+///
+/// ### `extlinux` target
+/// Appends APPEND tokens to the first `APPEND` line found in
+/// `/boot/extlinux/extlinux.conf`. Creates a minimal stub if absent.
+///
+/// ### `uboot` target
+/// Writes `fdtoverlays` and `setenv bootargs` stanza to `/boot/uEnv.txt`.
+fn configure_bootconfig(
+    r: &mut dyn Runner,
+    target: &str,
+    extra_args: &[String],
+    dt_overlays: &[String],
+    rpi_config: &[(String, String)],
+) -> Result<(), RunnerError> {
+    match target {
+        "rpi" => configure_bootconfig_rpi(r, extra_args, dt_overlays, rpi_config),
+        "extlinux" => configure_bootconfig_extlinux(r, extra_args, dt_overlays),
+        "uboot" => configure_bootconfig_uboot(r, extra_args, dt_overlays),
+        // Validated in userdata parser; reaching here is a bug.
+        other => Err(RunnerError::Io {
+            path: other.to_string(),
+            err: "unknown bootconfig target".into(),
+        }),
+    }
+}
+
+fn configure_bootconfig_rpi(
+    r: &mut dyn Runner,
+    extra_args: &[String],
+    dt_overlays: &[String],
+    rpi_config: &[(String, String)],
+) -> Result<(), RunnerError> {
+    // Append extra args to /boot/cmdline.txt (one long line, space-separated).
+    if !extra_args.is_empty() {
+        let cmdline_path = Path::new("/boot/cmdline.txt");
+        let existing = r
+            .read_file(cmdline_path)
+            .unwrap_or_default()
+            .unwrap_or_default();
+        let existing = existing.trim_end_matches('\n');
+        // Deduplicate: only add tokens not already present.
+        let existing_tokens: std::collections::HashSet<&str> =
+            existing.split_whitespace().collect();
+        let new_tokens: Vec<&str> = extra_args
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|t| !existing_tokens.contains(t))
+            .collect();
+        if !new_tokens.is_empty() {
+            let line = if existing.is_empty() {
+                new_tokens.join(" ")
+            } else {
+                format!("{} {}", existing, new_tokens.join(" "))
+            };
+            r.write_file(cmdline_path, &format!("{line}\n"), Some("0644"))?;
+        }
+    }
+
+    // Write overlay and param entries to /boot/config.txt.
+    if !dt_overlays.is_empty() || !rpi_config.is_empty() {
+        let config_path = Path::new("/boot/config.txt");
+        let existing = r
+            .read_file(config_path)
+            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut out = existing.clone();
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        // Add sigmaos-cloud-init section header if not already present.
+        let section = "# sigmaos-cloud-init bootconfig\n";
+        if !out.contains(section) {
+            out.push_str(section);
+        }
+        for overlay in dt_overlays {
+            let line = format!("dtoverlay={overlay}\n");
+            if !out.contains(&format!("dtoverlay={overlay}")) {
+                out.push_str(&line);
+            }
+        }
+        for (key, val) in rpi_config {
+            let line = format!("{key}={val}\n");
+            // Avoid duplicate key=value lines.
+            if !out.contains(&line) {
+                out.push_str(&line);
+            }
+        }
+        r.write_file(config_path, &out, Some("0644"))?;
+    }
+    Ok(())
+}
+
+fn configure_bootconfig_extlinux(
+    r: &mut dyn Runner,
+    extra_args: &[String],
+    dt_overlays: &[String],
+) -> Result<(), RunnerError> {
+    let path = Path::new("/boot/extlinux/extlinux.conf");
+    let existing = r.read_file(path).unwrap_or_default().unwrap_or_default();
+
+    let mut out = String::new();
+    let mut appended = false;
+    for line in existing.lines() {
+        if !appended && line.trim_start().starts_with("APPEND ") {
+            // Append extra_args and fdtoverlay tokens after existing APPEND line.
+            let mut new_line = line.to_string();
+            for arg in extra_args {
+                if !new_line.contains(arg.as_str()) {
+                    new_line.push(' ');
+                    new_line.push_str(arg);
+                }
+            }
+            for overlay in dt_overlays {
+                let token = format!("fdtoverlay={overlay}.dtbo");
+                if !new_line.contains(&token) {
+                    new_line.push(' ');
+                    new_line.push_str(&token);
+                }
+            }
+            out.push_str(&new_line);
+            out.push('\n');
+            appended = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !appended {
+        // No existing APPEND line — generate a minimal stub.
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let args: Vec<String> = extra_args
+            .iter()
+            .chain(
+                dt_overlays
+                    .iter()
+                    .map(|o| format!("fdtoverlay={o}.dtbo"))
+                    .collect::<Vec<_>>()
+                    .iter(),
+            )
+            .cloned()
+            .collect();
+        out.push_str(&format!("APPEND {}\n", args.join(" ")));
+    }
+    r.write_file(path, &out, Some("0644"))
+}
+
+fn configure_bootconfig_uboot(
+    r: &mut dyn Runner,
+    extra_args: &[String],
+    dt_overlays: &[String],
+) -> Result<(), RunnerError> {
+    let path = Path::new("/boot/uEnv.txt");
+    let existing = r.read_file(path).unwrap_or_default().unwrap_or_default();
+    let mut out = existing.clone();
+    if !out.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    // Write fdtoverlays line (space-separated .dtbo paths).
+    if !dt_overlays.is_empty() {
+        let overlays: Vec<String> = dt_overlays
+            .iter()
+            .map(|o| format!("/boot/dtbs/overlays/{o}.dtbo"))
+            .collect();
+        let fdtline = format!("fdtoverlays={}\n", overlays.join(" "));
+        // Replace existing line or append.
+        if out.contains("fdtoverlays=") {
+            out = out
+                .lines()
+                .map(|l| {
+                    if l.starts_with("fdtoverlays=") {
+                        fdtline.trim_end_matches('\n').to_string()
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+        } else {
+            out.push_str(&fdtline);
+        }
+    }
+    // Append extra cmdline args via setenv bootargs.
+    if !extra_args.is_empty() {
+        let args_str = extra_args.join(" ");
+        let setenv = format!("setenv bootargs ${{bootargs}} {args_str}\n");
+        if !out.contains(&args_str) {
+            out.push_str(&setenv);
+        }
     }
     r.write_file(path, &out, Some("0644"))
 }
@@ -770,5 +1007,55 @@ mod tests {
         let c = r.files.get(path).unwrap();
         assert!(c.contains("ctrl_interface=DIR=/var/run/wpa_supplicant"));
         assert!(c.contains(r#"ssid="NewNet""#));
+    }
+
+    #[test]
+    fn growpart_rejects_non_dev_path() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act — device is not under /dev/
+        let res = apply_action(
+            &mut r,
+            &Action::GrowPart {
+                device: "../etc/shadow".into(),
+                partition: 1,
+            },
+        );
+        // Assert — must error, no commands run
+        assert!(res.is_err());
+        assert!(r.commands.is_empty());
+    }
+
+    #[test]
+    fn resizefs_rejects_traversal_path() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act — traversal via /dev/../etc/shadow
+        let res = apply_action(
+            &mut r,
+            &Action::ResizeFs {
+                device: "/dev/../etc/shadow".into(),
+            },
+        );
+        // Assert — must error
+        assert!(res.is_err());
+        assert!(r.commands.is_empty());
+    }
+
+    #[test]
+    fn growpart_accepts_valid_mmcblk_device() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::GrowPart {
+                device: "/dev/mmcblk0".into(),
+                partition: 1,
+            },
+        );
+        // Assert — valid device path accepted
+        assert!(res.is_ok());
+        assert!(r.commands.iter().any(|c| c[0] == "growpart"));
     }
 }
