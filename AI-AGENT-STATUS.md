@@ -7,29 +7,29 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-cloud-init
-- **Description:** SigmaOS SigmaOS-cloud-init component
-- **Implementation:** Rust — 8 source file(s), ~2255 LOC
-- **Language:** rust · **Maturity:** Scaffold
+- **Description:** First-boot cloud provisioning — NoCloud datasource, cloud-config modules, per-instance semantics
+- **Implementation:** Rust — 8 source file(s), ~2267 LOC + 2 shell script(s), ~207 LOC
+- **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** chore: scaffold SigmaOS-cloud-init component (2026-12-25)
-- **Working tree:** 12 uncommitted change(s)
+- **Last commit:** docs(wiki): add _Sidebar.md navigation generated from wiki pages (2027-01-01)
+- **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-cloud-init.git
 - **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
-- **Interconnect:** **MISSING** `tools-sigmaos.sh`
-- **Provides:** component
+- **Interconnect:** `tools-sigmaos.sh` present
+- **Provides:** cloud-init, cloud-config, nocloud, first-boot-provisioning
 - **Depends on:** —
 
 ## What's next
 
-- **Declared maturity:** `Scaffold`
-- **Next milestone:** Hardware and runtime integration
-- **Test evidence:** Compiles and passes AAA unit tests
-- Declared next milestone: Hardware and runtime integration
-- Implement the declared `[contract] provides` surface with real, tested code — no placeholders (see AGENTS.md).
+- **Declared maturity:** `Implemented`
+- **Next milestone:** Additional datasources (ConfigDrive, OpenNebula), network-config, additional cc_* modules
+- **Test evidence:** cargo test --offline: 28 lib + 5 integration tests green; fmt/clippy clean; CLI dry-run verified
+- Declared next milestone: Additional datasources (ConfigDrive, OpenNebula), network-config, additional cc_* modules
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 
 ## AI agent rules for future development
