@@ -8,10 +8,10 @@ description = "First-boot cloud provisioning — NoCloud + ConfigDrive v2 dataso
 upstream = []
 
 [contract]
-provides = ["cloud-init", "cloud-config", "nocloud", "configdrive", "openstack-metadata", "first-boot-provisioning", "network-config", "growpart", "resizefs", "ntp-config", "packages-install", "wifi-config", "arm-bootconfig", "rpi-config", "extlinux-config", "uboot-config"]
+provides = ["cloud-init", "cloud-config", "nocloud", "configdrive", "openstack-metadata", "first-boot-provisioning", "network-config", "growpart", "resizefs", "ntp-config", "packages-install", "wifi-config", "arm-bootconfig", "rpi-config", "extlinux-config", "uboot-config", "disk-setup", "fs-setup"]
 depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test --offline: 75 lib + 5 integration tests green; fmt/clippy clean; modules: cc_packages/cc_ntp/cc_network_config/cc_growpart/cc_resizefs/cc_final_message/cc_wifi/cc_bootconfig covered; configdrive: probe/meta_data.json/SSH-keys/fallback-version/instance-id-fallback (9 tests); bootconfig tests: rpi cmdline.txt+config.txt, extlinux APPEND, uboot uEnv.txt"
-next_milestone = "OpenNebula datasource; disk_setup/fs_setup modules; configdrive SSH key injection to authorized_keys"
+test_evidence = "cargo test --offline: 93 lib + 5 integration tests green; fmt/clippy clean; modules: cc_packages/cc_ntp/cc_network_config/cc_growpart/cc_resizefs/cc_final_message/cc_wifi/cc_bootconfig covered; configdrive: probe/meta_data.json/SSH-keys/fallback-version/instance-id-fallback (9 tests); bootconfig tests: rpi cmdline.txt+config.txt, extlinux APPEND, uboot uEnv.txt; disk_setup (cc_disk_setup): parted GPT/MBR mklabel+mkpart, overwrite guard, invalid-device rejection; fs_setup (cc_fs_setup): mkfs.ext4/btrfs/xfs/vfat/swap, label, overwrite flag, invalid-device rejection; parse_size_to_mib unit tests; ordering: cc_disk_setup precedes cc_growpart/cc_resizefs"
+next_milestone = "OpenNebula datasource; configdrive SSH key injection to authorized_keys"

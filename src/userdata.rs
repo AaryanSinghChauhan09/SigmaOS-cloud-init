@@ -122,6 +122,62 @@ pub struct WifiNetwork {
     pub priority: i32,
 }
 
+/// Partition table type for `disk_setup:`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PartTableType {
+    /// GUID Partition Table (default; required for UEFI).
+    #[default]
+    Gpt,
+    /// Legacy MBR / MS-DOS partition table.
+    Mbr,
+}
+
+/// A single partition definition within a [`DiskSetupEntry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionDef {
+    /// Partition number (1-based). Auto-assigned if 0.
+    pub num: u32,
+    /// Partition type: `linux`, `efi`, `swap`, `lvm`, or a MBR type hex string.
+    pub part_type: String,
+    /// Partition size: bytes (plain number), kibibytes (`K`), mebibytes (`M`),
+    /// gibibytes (`G`), or `""` / `"0"` meaning "fill remaining space".
+    pub size: String,
+    /// Flag set on this partition (e.g. `boot`, `esp`, `lvm`).
+    pub flags: Vec<String>,
+}
+
+/// A `disk_setup:` entry — partition a disk at first boot.
+///
+/// Cloud-init-compatible: maps the `disk_setup:` key to named disk devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSetupEntry {
+    /// Target block device (e.g. `/dev/sda`, `/dev/mmcblk0`, `/dev/vda`).
+    pub device: String,
+    /// Partition table type to create.
+    pub table_type: PartTableType,
+    /// Whether to overwrite an existing partition table.
+    pub overwrite: bool,
+    /// Ordered list of partitions to create.
+    pub partitions: Vec<PartitionDef>,
+}
+
+/// A `fs_setup:` entry — format a partition at first boot.
+///
+/// Cloud-init-compatible: each entry formats a device with a given filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsSetupEntry {
+    /// Label for the filesystem (optional).
+    pub label: Option<String>,
+    /// Target block device or partition (e.g. `/dev/sda1`, `/dev/mmcblk0p1`).
+    pub device: String,
+    /// Filesystem type: `ext4`, `btrfs`, `xfs`, `vfat`, `swap`.
+    pub filesystem: String,
+    /// Whether to overwrite an existing filesystem (pass `-F` to mkfs).
+    pub overwrite: bool,
+    /// Extra arguments to pass to `mkfs.<type>`.
+    pub extra_opts: Vec<String>,
+}
+
 /// A `bootconfig:` entry — ARM SBC boot parameters and device-tree overlays.
 ///
 /// Supports three target formats:
@@ -190,6 +246,10 @@ pub struct CloudConfig {
     pub final_message: Option<String>,
     /// `bootconfig:` — ARM SBC boot parameters and device-tree overlay config.
     pub bootconfig: Vec<BootconfigEntry>,
+    /// `disk_setup:` — partition disks at first boot (cloud-init compatible).
+    pub disk_setup: Vec<DiskSetupEntry>,
+    /// `fs_setup:` — format partitions at first boot (cloud-init compatible).
+    pub fs_setup: Vec<FsSetupEntry>,
     /// Raw extra keys kept for forward compatibility reporting.
     pub extra_keys: Vec<String>,
 }
@@ -219,6 +279,8 @@ struct RawDoc {
     resizefs: Option<serde_yaml::Value>,
     final_message: Option<serde_yaml::Value>,
     bootconfig: Option<serde_yaml::Value>,
+    disk_setup: Option<serde_yaml::Value>,
+    fs_setup: Option<serde_yaml::Value>,
     #[serde(flatten)]
     rest: BTreeMap<String, serde_yaml::Value>,
 }
@@ -720,6 +782,18 @@ pub fn parse_cloud_config(text: &str) -> Result<CloudConfig, UserDataError> {
         .map(parse_bootconfig)
         .transpose()?
         .unwrap_or_default();
+    cfg.disk_setup = raw
+        .disk_setup
+        .as_ref()
+        .map(parse_disk_setup)
+        .transpose()?
+        .unwrap_or_default();
+    cfg.fs_setup = raw
+        .fs_setup
+        .as_ref()
+        .map(parse_fs_setup)
+        .transpose()?
+        .unwrap_or_default();
     cfg.extra_keys = raw.rest.keys().cloned().collect();
     Ok(cfg)
 }
@@ -728,6 +802,202 @@ pub fn parse_cloud_config(text: &str) -> Result<CloudConfig, UserDataError> {
 pub fn load_user_data(path: &Path) -> Result<CloudConfig, UserDataError> {
     let text = std::fs::read_to_string(path)?;
     parse_cloud_config(&text)
+}
+
+/// Parse a `disk_setup:` value.
+///
+/// Accepts the cloud-init-compatible mapping form where each key is a device
+/// path:
+/// ```yaml
+/// disk_setup:
+///   /dev/sda:
+///     table_type: gpt
+///     overwrite: false
+///     partitions:
+///       - num: 1
+///         part_type: efi
+///         size: 512M
+///         flags: [esp]
+///       - num: 2
+///         part_type: linux
+///         size: ""
+/// ```
+fn parse_disk_setup(v: &serde_yaml::Value) -> Result<Vec<DiskSetupEntry>, UserDataError> {
+    let map = match v {
+        serde_yaml::Value::Mapping(m) => m,
+        serde_yaml::Value::Null => return Ok(Vec::new()),
+        _ => return Err(UserDataError::Field("disk_setup: expected mapping".into())),
+    };
+    let mut out = Vec::new();
+    for (key, val) in map {
+        let device = yaml_to_string(key)?;
+        if !device.starts_with("/dev/") {
+            return Err(UserDataError::Field(format!(
+                "disk_setup: device '{device}' must start with /dev/"
+            )));
+        }
+        if std::path::Path::new(&device)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(UserDataError::Field(format!(
+                "disk_setup: device '{device}' contains path traversal"
+            )));
+        }
+        let cfg = match val {
+            serde_yaml::Value::Mapping(m) => m,
+            _ => {
+                return Err(UserDataError::Field(format!(
+                    "disk_setup: value for '{device}' must be a mapping"
+                )))
+            }
+        };
+        let get = |k: &str| cfg.get(serde_yaml::Value::String(k.into()));
+        let table_type = match get("table_type")
+            .map(yaml_to_string)
+            .transpose()?
+            .as_deref()
+        {
+            Some("mbr") | Some("dos") => PartTableType::Mbr,
+            Some("gpt") | None => PartTableType::Gpt,
+            Some(other) => {
+                return Err(UserDataError::Field(format!(
+                    "disk_setup: unknown table_type '{other}'"
+                )))
+            }
+        };
+        let overwrite = get("overwrite")
+            .map(|v| yaml_to_bool(v, "disk_setup.overwrite"))
+            .transpose()?
+            .unwrap_or(false);
+        let partitions = get("partitions")
+            .map(parse_partition_defs)
+            .transpose()?
+            .unwrap_or_default();
+        out.push(DiskSetupEntry {
+            device,
+            table_type,
+            overwrite,
+            partitions,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_partition_defs(v: &serde_yaml::Value) -> Result<Vec<PartitionDef>, UserDataError> {
+    let seq = match v {
+        serde_yaml::Value::Sequence(s) => s,
+        serde_yaml::Value::Null => return Ok(Vec::new()),
+        _ => {
+            return Err(UserDataError::Field(
+                "disk_setup.partitions: expected sequence".into(),
+            ))
+        }
+    };
+    let mut out = Vec::new();
+    for item in seq {
+        let m = match item {
+            serde_yaml::Value::Mapping(m) => m,
+            _ => {
+                return Err(UserDataError::Field(
+                    "partition entry must be a mapping".into(),
+                ))
+            }
+        };
+        let get = |k: &str| m.get(serde_yaml::Value::String(k.into()));
+        let num = get("num")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(0);
+        let part_type = get("part_type")
+            .map(yaml_to_string)
+            .transpose()?
+            .unwrap_or_else(|| "linux".into());
+        let size = get("size")
+            .map(yaml_to_string)
+            .transpose()?
+            .unwrap_or_default();
+        let flags = get("flags")
+            .map(yaml_to_string_vec)
+            .transpose()?
+            .unwrap_or_default();
+        out.push(PartitionDef {
+            num,
+            part_type,
+            size,
+            flags,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse a `fs_setup:` sequence.
+fn parse_fs_setup(v: &serde_yaml::Value) -> Result<Vec<FsSetupEntry>, UserDataError> {
+    let seq = match v {
+        serde_yaml::Value::Sequence(s) => s,
+        serde_yaml::Value::Null => return Ok(Vec::new()),
+        _ => return Err(UserDataError::Field("fs_setup: expected sequence".into())),
+    };
+    let mut out = Vec::new();
+    for item in seq {
+        let m = match item {
+            serde_yaml::Value::Mapping(m) => m,
+            _ => {
+                return Err(UserDataError::Field(
+                    "fs_setup entry must be a mapping".into(),
+                ))
+            }
+        };
+        let get = |k: &str| m.get(serde_yaml::Value::String(k.into()));
+        let device = get("device")
+            .map(yaml_to_string)
+            .transpose()?
+            .ok_or_else(|| UserDataError::Field("fs_setup entry missing 'device'".into()))?;
+        if !device.starts_with("/dev/") {
+            return Err(UserDataError::Field(format!(
+                "fs_setup: device '{device}' must start with /dev/"
+            )));
+        }
+        if std::path::Path::new(&device)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(UserDataError::Field(format!(
+                "fs_setup: device '{device}' contains path traversal"
+            )));
+        }
+        let filesystem = get("filesystem")
+            .map(yaml_to_string)
+            .transpose()?
+            .unwrap_or_else(|| "ext4".into());
+        // Allowlist filesystem types.
+        match filesystem.as_str() {
+            "ext4" | "ext3" | "ext2" | "btrfs" | "xfs" | "vfat" | "fat32" | "swap" | "f2fs"
+            | "ntfs" | "exfat" => {}
+            other => {
+                return Err(UserDataError::Field(format!(
+                    "fs_setup: unsupported filesystem '{other}'"
+                )))
+            }
+        }
+        let label = get("label").map(yaml_to_string).transpose()?;
+        let overwrite = get("overwrite")
+            .map(|v| yaml_to_bool(v, "fs_setup.overwrite"))
+            .transpose()?
+            .unwrap_or(false);
+        let extra_opts = get("extra_opts")
+            .map(yaml_to_string_vec)
+            .transpose()?
+            .unwrap_or_default();
+        out.push(FsSetupEntry {
+            label,
+            device,
+            filesystem,
+            overwrite,
+            extra_opts,
+        });
+    }
+    Ok(out)
 }
 
 /// Parse a `bootconfig:` value — either a single mapping or a sequence of
@@ -1160,5 +1430,158 @@ wifi_networks:
         // Assert
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("missing 'target'"));
+    }
+
+    // ─── disk_setup tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn parses_disk_setup_gpt_with_partitions_aaa() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /dev/sda:\n",
+            "    table_type: gpt\n",
+            "    overwrite: false\n",
+            "    partitions:\n",
+            "      - num: 1\n",
+            "        part_type: efi\n",
+            "        size: 512M\n",
+            "        flags: [esp]\n",
+            "      - num: 2\n",
+            "        part_type: linux\n",
+            "        size: \"\"\n",
+        );
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.disk_setup.len(), 1);
+        let ds = &cfg.disk_setup[0];
+        assert_eq!(ds.device, "/dev/sda");
+        assert_eq!(ds.table_type, PartTableType::Gpt);
+        assert!(!ds.overwrite);
+        assert_eq!(ds.partitions.len(), 2);
+        assert_eq!(ds.partitions[0].part_type, "efi");
+        assert_eq!(ds.partitions[0].size, "512M");
+        assert_eq!(ds.partitions[0].flags, vec!["esp"]);
+        assert_eq!(ds.partitions[1].size, "");
+    }
+
+    #[test]
+    fn parses_disk_setup_mbr_aaa() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /dev/mmcblk0:\n",
+            "    table_type: mbr\n",
+            "    overwrite: true\n",
+        );
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.disk_setup[0].table_type, PartTableType::Mbr);
+        assert!(cfg.disk_setup[0].overwrite);
+    }
+
+    #[test]
+    fn disk_setup_rejects_non_dev_path_aaa() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /etc/passwd:\n",
+            "    table_type: gpt\n",
+        );
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_err());
+        assert!(
+            res.unwrap_err().to_string().contains("/dev/"),
+            "error should mention /dev/ prefix"
+        );
+    }
+
+    #[test]
+    fn disk_setup_rejects_unknown_table_type_aaa() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /dev/sda:\n",
+            "    table_type: bsd\n",
+        );
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("unknown table_type"));
+    }
+
+    // ─── fs_setup tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn parses_fs_setup_sequence_aaa() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "fs_setup:\n",
+            "  - device: /dev/sda1\n",
+            "    filesystem: vfat\n",
+            "    label: EFI\n",
+            "    overwrite: true\n",
+            "  - device: /dev/sda2\n",
+            "    filesystem: btrfs\n",
+        );
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.fs_setup.len(), 2);
+        let efi = &cfg.fs_setup[0];
+        assert_eq!(efi.device, "/dev/sda1");
+        assert_eq!(efi.filesystem, "vfat");
+        assert_eq!(efi.label.as_deref(), Some("EFI"));
+        assert!(efi.overwrite);
+        let root = &cfg.fs_setup[1];
+        assert_eq!(root.device, "/dev/sda2");
+        assert_eq!(root.filesystem, "btrfs");
+        assert!(!root.overwrite);
+    }
+
+    #[test]
+    fn fs_setup_rejects_non_dev_path_aaa() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "fs_setup:\n",
+            "  - device: /tmp/fake\n",
+            "    filesystem: ext4\n",
+        );
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn fs_setup_rejects_unsupported_filesystem_aaa() {
+        // Arrange
+        let doc = concat!(
+            "#cloud-config\n",
+            "fs_setup:\n",
+            "  - device: /dev/sda1\n",
+            "    filesystem: zfs\n",
+        );
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_err());
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("unsupported filesystem"),
+            "expected 'unsupported filesystem' error"
+        );
     }
 }

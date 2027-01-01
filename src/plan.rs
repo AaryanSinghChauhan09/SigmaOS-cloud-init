@@ -117,6 +117,30 @@ pub enum Action {
         /// Extra key=value params for Raspberry Pi `/boot/config.txt`.
         rpi_config: Vec<(String, String)>,
     },
+    /// Partition a block device with `parted`/`sgdisk` (cloud-init `disk_setup`).
+    DiskSetup {
+        /// Target block device (e.g. `/dev/sda`, `/dev/mmcblk0`).
+        device: String,
+        /// Partition table type: `gpt` or `mbr`.
+        table_type: String,
+        /// Whether to overwrite an existing partition table.
+        overwrite: bool,
+        /// Ordered list of partition definitions: (num, part_type, size, flags).
+        partitions: Vec<(u32, String, String, Vec<String>)>,
+    },
+    /// Format a partition with `mkfs.<type>` (cloud-init `fs_setup`).
+    FsSetup {
+        /// Optional filesystem label.
+        label: Option<String>,
+        /// Target block device or partition (e.g. `/dev/sda1`).
+        device: String,
+        /// Filesystem type: `ext4`, `btrfs`, `xfs`, `vfat`, `swap`, etc.
+        filesystem: String,
+        /// Whether to overwrite an existing filesystem (pass `-F` / `--force`).
+        overwrite: bool,
+        /// Extra arguments forwarded to `mkfs.<type>`.
+        extra_opts: Vec<String>,
+    },
     /// Skip marker: module intentionally did nothing.
     Skipped {
         /// Reason.
@@ -187,6 +211,28 @@ impl Action {
                 "configure bootconfig target={target} args={} overlays={}",
                 extra_args.join(" "),
                 dt_overlays.join(",")
+            ),
+            Action::DiskSetup {
+                device,
+                table_type,
+                partitions,
+                overwrite,
+            } => format!(
+                "disk_setup {device} table={table_type} partitions={} overwrite={overwrite}",
+                partitions.len()
+            ),
+            Action::FsSetup {
+                device,
+                filesystem,
+                label,
+                overwrite,
+                ..
+            } => format!(
+                "fs_setup {device} fs={filesystem}{} overwrite={overwrite}",
+                label
+                    .as_deref()
+                    .map(|l| format!(" label={l}"))
+                    .unwrap_or_default()
             ),
             Action::Skipped { reason } => format!("skip: {reason}"),
         }
@@ -287,6 +333,19 @@ mod tests {
                 password: Some("secret".into()),
                 hidden: false,
                 priority: 0,
+            },
+            Action::DiskSetup {
+                device: "/dev/sda".into(),
+                table_type: "gpt".into(),
+                overwrite: false,
+                partitions: vec![(1, "linux".into(), "10G".into(), vec![])],
+            },
+            Action::FsSetup {
+                label: Some("root".into()),
+                device: "/dev/sda1".into(),
+                filesystem: "ext4".into(),
+                overwrite: false,
+                extra_opts: vec![],
             },
             Action::Skipped { reason: "r".into() },
         ];

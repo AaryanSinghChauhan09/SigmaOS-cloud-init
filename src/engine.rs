@@ -268,6 +268,48 @@ impl<'a> Engine<'a> {
             .collect();
         out.push(("cc_network_config", net_actions, None));
 
+        // cc_disk_setup — partition block devices at first boot.
+        //
+        // Runs before growpart/resizefs so storage is ready for subsequent
+        // modules (filesystem format, mount, package install).
+        let disk_setup_actions: Vec<Action> = cfg
+            .disk_setup
+            .iter()
+            .map(|ds| {
+                use crate::userdata::PartTableType;
+                Action::DiskSetup {
+                    device: ds.device.clone(),
+                    table_type: match ds.table_type {
+                        PartTableType::Gpt => "gpt".to_string(),
+                        PartTableType::Mbr => "mbr".to_string(),
+                    },
+                    overwrite: ds.overwrite,
+                    partitions: ds
+                        .partitions
+                        .iter()
+                        .map(|p| (p.num, p.part_type.clone(), p.size.clone(), p.flags.clone()))
+                        .collect(),
+                }
+            })
+            .collect();
+        out.push(("cc_disk_setup", disk_setup_actions, None));
+
+        // cc_fs_setup — format partitions at first boot.
+        //
+        // Runs after cc_disk_setup so the target partitions exist.
+        let fs_setup_actions: Vec<Action> = cfg
+            .fs_setup
+            .iter()
+            .map(|fs| Action::FsSetup {
+                label: fs.label.clone(),
+                device: fs.device.clone(),
+                filesystem: fs.filesystem.clone(),
+                overwrite: fs.overwrite,
+                extra_opts: fs.extra_opts.clone(),
+            })
+            .collect();
+        out.push(("cc_fs_setup", fs_setup_actions, None));
+
         // cc_growpart — expand partition to fill device (e.g. after flash to SD card).
         let growpart_actions: Vec<Action> = match &cfg.growpart {
             Some(gp) => vec![Action::GrowPart {
@@ -905,6 +947,111 @@ mod tests {
         assert!(
             uenv.contains("earlycon"),
             "uEnv.txt missing extra arg: {uenv}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_disk_setup_plan_produced_aaa() {
+        // Arrange
+        let cfg = parse_cloud_config(concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /dev/sda:\n",
+            "    table_type: gpt\n",
+            "    overwrite: true\n",
+            "    partitions:\n",
+            "      - num: 1\n",
+            "        part_type: efi\n",
+            "        size: 512M\n",
+            "        flags: [esp]\n",
+            "      - num: 2\n",
+            "        part_type: linux\n",
+            "        size: \"\"\n",
+        ))
+        .unwrap();
+        let (mut r, state, iid) = engine_with("disk-setup", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert — cc_disk_setup module emits DiskSetup action
+        let ds = reports
+            .iter()
+            .find(|r| r.module == "cc_disk_setup")
+            .unwrap();
+        assert_eq!(ds.actions.len(), 1);
+        assert!(matches!(
+            &ds.actions[0],
+            Action::DiskSetup { device, .. } if device == "/dev/sda"
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_fs_setup_plan_produced_aaa() {
+        // Arrange
+        let cfg = parse_cloud_config(concat!(
+            "#cloud-config\n",
+            "fs_setup:\n",
+            "  - device: /dev/sda1\n",
+            "    filesystem: vfat\n",
+            "    label: EFI\n",
+            "    overwrite: true\n",
+            "  - device: /dev/sda2\n",
+            "    filesystem: btrfs\n",
+            "    label: root\n",
+        ))
+        .unwrap();
+        let (mut r, state, iid) = engine_with("fs-setup", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert — cc_fs_setup module emits two FsSetup actions
+        let fs = reports.iter().find(|r| r.module == "cc_fs_setup").unwrap();
+        assert_eq!(fs.actions.len(), 2);
+        assert!(matches!(
+            &fs.actions[0],
+            Action::FsSetup { device, filesystem, .. }
+                if device == "/dev/sda1" && filesystem == "vfat"
+        ));
+        assert!(matches!(
+            &fs.actions[1],
+            Action::FsSetup { device, filesystem, .. }
+                if device == "/dev/sda2" && filesystem == "btrfs"
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_disk_setup_runs_before_growpart_aaa() {
+        // Arrange: disk_setup + growpart in same config
+        let cfg = parse_cloud_config(concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /dev/vda:\n",
+            "    table_type: gpt\n",
+            "    overwrite: true\n",
+            "growpart:\n",
+            "  device: /dev/vda\n",
+            "  partition: 1\n",
+        ))
+        .unwrap();
+        let (mut r, state, iid) = engine_with("disk-order", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert — cc_disk_setup appears before cc_growpart in the plan
+        let ds_pos = reports
+            .iter()
+            .position(|r| r.module == "cc_disk_setup")
+            .unwrap();
+        let gp_pos = reports
+            .iter()
+            .position(|r| r.module == "cc_growpart")
+            .unwrap();
+        assert!(
+            ds_pos < gp_pos,
+            "cc_disk_setup (pos {ds_pos}) must precede cc_growpart (pos {gp_pos})"
         );
         let _ = std::fs::remove_dir_all(&state);
     }

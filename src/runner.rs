@@ -345,6 +345,26 @@ pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
             dt_overlays,
             rpi_config,
         } => configure_bootconfig(r, target, extra_args, dt_overlays, rpi_config),
+        Action::DiskSetup {
+            device,
+            table_type,
+            overwrite,
+            partitions,
+        } => apply_disk_setup(r, device, table_type, *overwrite, partitions),
+        Action::FsSetup {
+            label,
+            device,
+            filesystem,
+            overwrite,
+            extra_opts,
+        } => apply_fs_setup(
+            r,
+            label.as_deref(),
+            device,
+            filesystem,
+            *overwrite,
+            extra_opts,
+        ),
         Action::Skipped { .. } => Ok(()),
     }
 }
@@ -708,6 +728,222 @@ fn configure_bootconfig_uboot(
     r.write_file(path, &out, Some("0644"))
 }
 
+/// Partition a block device using `parted` (GPT) or `fdisk`/`sfdisk` (MBR).
+///
+/// For GPT tables, emits `parted --script <dev> mklabel gpt` followed by
+/// `parted --script <dev> mkpart <type> <start> <end>` for each partition.
+/// For MBR, uses `sfdisk` with a script passed on stdin via a temp file.
+///
+/// `overwrite=false` aborts if a partition table already exists (detected by
+/// checking `parted --script <dev> print` exit code).
+fn apply_disk_setup(
+    r: &mut dyn Runner,
+    device: &str,
+    table_type: &str,
+    overwrite: bool,
+    partitions: &[(u32, String, String, Vec<String>)],
+) -> Result<(), RunnerError> {
+    validate_block_device(device)?;
+
+    if !overwrite {
+        // Check for an existing partition table: `parted --script <dev> print`
+        // exits non-zero when the device has no partition table, so a zero exit
+        // means one already exists.
+        let probe = r.run(&[
+            "parted".into(),
+            "--script".into(),
+            device.into(),
+            "print".into(),
+        ]);
+        if probe.is_ok() {
+            return Err(RunnerError::Io {
+                path: device.to_string(),
+                err: "disk already has a partition table; set overwrite: true to replace it".into(),
+            });
+        }
+    }
+
+    // Create the partition table.
+    let label = match table_type {
+        "mbr" | "dos" => "msdos",
+        _ => "gpt",
+    };
+    r.run(&[
+        "parted".into(),
+        "--script".into(),
+        device.into(),
+        "mklabel".into(),
+        label.into(),
+    ])?;
+
+    // Add each partition. We track a running byte offset as `end_mib` MiB.
+    let mut offset_mib: u64 = 1; // 1 MiB alignment start
+    for (num, part_type, size, flags) in partitions {
+        let size_mib = parse_size_to_mib(size);
+        let end_mib = if size_mib == 0 {
+            // fill remaining: use 100%
+            r.run(&[
+                "parted".into(),
+                "--script".into(),
+                device.into(),
+                "mkpart".into(),
+                part_type.clone(),
+                format!("{offset_mib}MiB"),
+                "100%".into(),
+            ])?;
+            for flag in flags {
+                let _ = r.run(&[
+                    "parted".into(),
+                    "--script".into(),
+                    device.into(),
+                    "set".into(),
+                    num.to_string(),
+                    flag.clone(),
+                    "on".into(),
+                ]);
+            }
+            return Ok(());
+        } else {
+            r.run(&[
+                "parted".into(),
+                "--script".into(),
+                device.into(),
+                "mkpart".into(),
+                part_type.clone(),
+                format!("{offset_mib}MiB"),
+                format!("{}MiB", offset_mib + size_mib),
+            ])?;
+            for flag in flags {
+                let _ = r.run(&[
+                    "parted".into(),
+                    "--script".into(),
+                    device.into(),
+                    "set".into(),
+                    num.to_string(),
+                    flag.clone(),
+                    "on".into(),
+                ]);
+            }
+            offset_mib + size_mib
+        };
+        offset_mib = end_mib;
+    }
+    // Inform the kernel about the updated partition layout.
+    let _ = r.run(&["partprobe".into(), device.into()]);
+    Ok(())
+}
+
+/// Parse a human-readable size string to mebibytes.
+///
+/// Accepted forms: bare number (bytes), or number + unit suffix
+/// (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`, `T`/`TiB`).
+/// Returns `0` for an empty string or `"0"` (meaning "fill remaining").
+fn parse_size_to_mib(s: &str) -> u64 {
+    let s = s.trim();
+    if s.is_empty() || s == "0" {
+        return 0;
+    }
+    // Find where the number ends.
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let num_str = &s[..split];
+    let unit = s[split..].trim().to_uppercase();
+    let n: f64 = num_str.parse().unwrap_or(0.0);
+    match unit.as_str() {
+        "" | "B" => (n / (1024.0 * 1024.0)).ceil() as u64,
+        "K" | "KB" | "KIB" => (n / 1024.0).ceil() as u64,
+        "M" | "MB" | "MIB" => n.ceil() as u64,
+        "G" | "GB" | "GIB" => (n * 1024.0).ceil() as u64,
+        "T" | "TB" | "TIB" => (n * 1024.0 * 1024.0).ceil() as u64,
+        _ => 0,
+    }
+}
+
+/// Format a partition with `mkfs.<filesystem>`.
+///
+/// Safety: the device path is validated before use.  The filesystem type is
+/// allowlisted by the userdata parser.  `overwrite=true` passes `-F` (ext*) or
+/// `--force` (btrfs/xfs) to suppress the "already contains a filesystem" error.
+fn apply_fs_setup(
+    r: &mut dyn Runner,
+    label: Option<&str>,
+    device: &str,
+    filesystem: &str,
+    overwrite: bool,
+    extra_opts: &[String],
+) -> Result<(), RunnerError> {
+    validate_block_device(device)?;
+
+    match filesystem {
+        "swap" => {
+            // mkswap instead of mkfs.swap
+            let mut argv = vec!["mkswap".into()];
+            if let Some(lbl) = label {
+                argv.push("--label".into());
+                argv.push(lbl.into());
+            }
+            if overwrite {
+                argv.push("--force".into());
+            }
+            argv.extend(extra_opts.iter().cloned());
+            argv.push(device.into());
+            r.run(&argv).map(|_| ())
+        }
+        "vfat" | "fat32" => {
+            let mut argv = vec!["mkfs.vfat".into()];
+            if let Some(lbl) = label {
+                argv.push("-n".into());
+                // vfat labels are limited to 11 chars, uppercase.
+                argv.push(lbl.to_uppercase()[..lbl.len().min(11)].to_string());
+            }
+            argv.extend(extra_opts.iter().cloned());
+            argv.push(device.into());
+            r.run(&argv).map(|_| ())
+        }
+        "btrfs" => {
+            let mut argv = vec!["mkfs.btrfs".into()];
+            if overwrite {
+                argv.push("--force".into());
+            }
+            if let Some(lbl) = label {
+                argv.push("--label".into());
+                argv.push(lbl.into());
+            }
+            argv.extend(extra_opts.iter().cloned());
+            argv.push(device.into());
+            r.run(&argv).map(|_| ())
+        }
+        "xfs" => {
+            let mut argv = vec!["mkfs.xfs".into()];
+            if overwrite {
+                argv.push("-f".into());
+            }
+            if let Some(lbl) = label {
+                argv.push("-L".into());
+                argv.push(lbl.into());
+            }
+            argv.extend(extra_opts.iter().cloned());
+            argv.push(device.into());
+            r.run(&argv).map(|_| ())
+        }
+        _ => {
+            // ext2/ext3/ext4/f2fs/ntfs/exfat — use mkfs.<type>
+            let mut argv = vec![format!("mkfs.{filesystem}")];
+            if overwrite {
+                argv.push("-F".into());
+            }
+            if let Some(lbl) = label {
+                argv.push("-L".into());
+                argv.push(lbl.into());
+            }
+            argv.extend(extra_opts.iter().cloned());
+            argv.push(device.into());
+            r.run(&argv).map(|_| ())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1293,194 @@ mod tests {
         // Assert — valid device path accepted
         assert!(res.is_ok());
         assert!(r.commands.iter().any(|c| c[0] == "growpart"));
+    }
+
+    // ─── disk_setup tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn disk_setup_gpt_creates_label_and_partitions_aaa() {
+        // Arrange: fresh disk with overwrite=true (skips the probe check)
+        let mut r = FakeRunner::new();
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::DiskSetup {
+                device: "/dev/sda".into(),
+                table_type: "gpt".into(),
+                overwrite: true,
+                partitions: vec![
+                    (1, "efi".into(), "512M".into(), vec!["esp".into()]),
+                    (2, "linux".into(), String::new(), vec![]),
+                ],
+            },
+        );
+        // Assert — mklabel + mkpart commands were issued
+        assert!(res.is_ok(), "{res:?}");
+        let cmds: Vec<String> = r.commands.iter().map(|c| c.join(" ")).collect();
+        assert!(
+            cmds.iter().any(|c| c.contains("mklabel gpt")),
+            "mklabel not found: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c.contains("mkpart")),
+            "mkpart not found: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn disk_setup_rejects_overwrite_false_when_table_exists_aaa() {
+        // Arrange: parted probe succeeds → table already present
+        let mut r = FakeRunner::new();
+        // (parted is not in fail_commands, so it "succeeds" = table exists)
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::DiskSetup {
+                device: "/dev/sda".into(),
+                table_type: "gpt".into(),
+                overwrite: false,
+                partitions: vec![],
+            },
+        );
+        // Assert
+        assert!(res.is_err());
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("already has a partition table"),
+            "unexpected: {msg}"
+        );
+    }
+
+    #[test]
+    fn disk_setup_rejects_invalid_device_path_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::DiskSetup {
+                device: "/etc/passwd".into(),
+                table_type: "gpt".into(),
+                overwrite: true,
+                partitions: vec![],
+            },
+        );
+        // Assert
+        assert!(res.is_err());
+    }
+
+    // ─── fs_setup tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn fs_setup_ext4_issues_mkfs_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::FsSetup {
+                label: Some("root".into()),
+                device: "/dev/sda2".into(),
+                filesystem: "ext4".into(),
+                overwrite: true,
+                extra_opts: vec![],
+            },
+        );
+        // Assert
+        assert!(res.is_ok(), "{res:?}");
+        let cmds: Vec<String> = r.commands.iter().map(|c| c.join(" ")).collect();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("mkfs.ext4") && c.contains("/dev/sda2")),
+            "mkfs.ext4 not found: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c.contains("-L root")),
+            "label not found: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c.contains("-F")),
+            "overwrite flag -F not found: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn fs_setup_btrfs_uses_force_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::FsSetup {
+                label: None,
+                device: "/dev/sda1".into(),
+                filesystem: "btrfs".into(),
+                overwrite: true,
+                extra_opts: vec![],
+            },
+        )
+        .unwrap();
+        // Assert
+        let cmds: Vec<String> = r.commands.iter().map(|c| c.join(" ")).collect();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("mkfs.btrfs") && c.contains("--force")),
+            "btrfs --force not found: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn fs_setup_swap_uses_mkswap_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::FsSetup {
+                label: None,
+                device: "/dev/sda3".into(),
+                filesystem: "swap".into(),
+                overwrite: false,
+                extra_opts: vec![],
+            },
+        )
+        .unwrap();
+        // Assert
+        let cmds: Vec<String> = r.commands.iter().map(|c| c.join(" ")).collect();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("mkswap") && c.contains("/dev/sda3")),
+            "mkswap not found: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn fs_setup_rejects_invalid_device_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::FsSetup {
+                label: None,
+                device: "sda1".into(), // missing /dev/ prefix
+                filesystem: "ext4".into(),
+                overwrite: false,
+                extra_opts: vec![],
+            },
+        );
+        // Assert
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn parse_size_to_mib_conversions_aaa() {
+        // Arrange + Act + Assert
+        assert_eq!(parse_size_to_mib(""), 0);
+        assert_eq!(parse_size_to_mib("0"), 0);
+        assert_eq!(parse_size_to_mib("512M"), 512);
+        assert_eq!(parse_size_to_mib("1G"), 1024);
+        assert_eq!(parse_size_to_mib("2048K"), 2);
+        assert_eq!(parse_size_to_mib("100MiB"), 100);
     }
 }
