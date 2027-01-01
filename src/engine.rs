@@ -47,6 +47,9 @@ pub struct Engine<'a> {
     pub state_dir: PathBuf,
     /// Instance id for per-instance semantics.
     pub instance_id: String,
+    /// SSH public keys sourced from datasource meta-data (ConfigDrive/NoCloud).
+    /// Injected into the first non-default user's `authorized_keys` on first boot.
+    pub datasource_ssh_keys: Vec<String>,
 }
 
 impl<'a> Engine<'a> {
@@ -56,12 +59,18 @@ impl<'a> Engine<'a> {
             runner,
             state_dir,
             instance_id,
+            datasource_ssh_keys: Vec::new(),
         }
     }
 
     /// Convenience constructor from a datasource.
     pub fn for_datasource(runner: &'a mut dyn Runner, ds: &DataSource, state_dir: PathBuf) -> Self {
-        Self::new(runner, state_dir, ds_instance_id(ds))
+        Self {
+            runner,
+            state_dir,
+            instance_id: ds_instance_id(ds),
+            datasource_ssh_keys: ds.ssh_public_keys.clone(),
+        }
     }
 
     fn module_marker(&self, module: &str) -> PathBuf {
@@ -200,6 +209,27 @@ impl<'a> Engine<'a> {
             ssh_actions.push(Action::SetSshPasswordAuth { enabled: pw });
         }
         out.push(("cc_ssh", ssh_actions, None));
+
+        // cc_ssh_inject_keys — inject datasource SSH public keys into the first
+        // user's authorized_keys.  Runs when the datasource provided keys that
+        // weren't already included in cc_users ssh_authorized_keys.
+        let inject_keys_actions: Vec<Action> = if !self.datasource_ssh_keys.is_empty() {
+            // Find the first non-default user from the cloud-config; fall back
+            // to "ubuntu" (Debian/Ubuntu cloud images default user).
+            let target_user = cfg
+                .users
+                .iter()
+                .find(|u| u.active && u.name != "default")
+                .map(|u| u.name.clone())
+                .unwrap_or_else(|| "ubuntu".to_string());
+            vec![Action::InjectSshKeys {
+                username: target_user,
+                public_keys: self.datasource_ssh_keys.clone(),
+            }]
+        } else {
+            Vec::new()
+        };
+        out.push(("cc_ssh_inject_keys", inject_keys_actions, None));
 
         // cc_package_update / cc_package_upgrade
         let mut pkg_actions = Vec::new();
@@ -948,6 +978,67 @@ mod tests {
             uenv.contains("earlycon"),
             "uEnv.txt missing extra arg: {uenv}"
         );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_ssh_inject_keys_from_datasource_aaa() {
+        // Arrange: datasource carries SSH key, no user-data keys
+        let cfg =
+            parse_cloud_config("#cloud-config\nusers:\n  - name: sigma\n    lock_passwd: true\n")
+                .unwrap();
+        let (mut r, state, iid) = engine_with("ssh-inject", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        e.datasource_ssh_keys = vec!["ssh-ed25519 AAAA datasource-key".into()];
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — authorized_keys written for 'sigma'
+        let path = Path::new("/home/sigma/.ssh/authorized_keys");
+        let content = r.files.get(path).expect("authorized_keys not written");
+        assert!(
+            content.contains("ssh-ed25519 AAAA datasource-key"),
+            "key missing: {content}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_ssh_inject_keys_falls_back_to_ubuntu_aaa() {
+        // Arrange: no users in config, datasource has keys
+        let cfg = parse_cloud_config("#cloud-config\nhostname: cloud-box\n").unwrap();
+        let (mut r, state, iid) = engine_with("ssh-inject-fb", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        e.datasource_ssh_keys = vec!["ssh-rsa AAAB fallback-key".into()];
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — falls back to 'ubuntu' as default user
+        let path = Path::new("/home/ubuntu/.ssh/authorized_keys");
+        let content = r
+            .files
+            .get(path)
+            .expect("authorized_keys not written for ubuntu");
+        assert!(
+            content.contains("ssh-rsa AAAB fallback-key"),
+            "key missing: {content}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_ssh_inject_keys_noop_when_no_datasource_keys_aaa() {
+        // Arrange: no datasource keys
+        let cfg = parse_cloud_config("#cloud-config\nhostname: vm\n").unwrap();
+        let (mut r, state, iid) = engine_with("ssh-inject-noop", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // e.datasource_ssh_keys is empty by default
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert — cc_ssh_inject_keys produces no actions
+        let module = reports
+            .iter()
+            .find(|r| r.module == "cc_ssh_inject_keys")
+            .unwrap();
+        assert!(module.actions.is_empty());
         let _ = std::fs::remove_dir_all(&state);
     }
 

@@ -55,6 +55,10 @@ pub struct DataSource {
     pub seed_dir: PathBuf,
     /// All meta-data keys found (for `--json` reporting).
     pub meta: BTreeMap<String, String>,
+    /// SSH public keys to inject into the default user's `authorized_keys`
+    /// at first boot.  Sourced from NoCloud `public-keys` or ConfigDrive
+    /// `meta_data.json`'s `public_keys` map.
+    pub ssh_public_keys: Vec<String>,
 }
 
 fn first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
@@ -96,12 +100,24 @@ pub fn probe(dir: &Path) -> Result<DataSource, DataSourceError> {
     }
     let instance_id = meta.get("instance-id").cloned();
     let local_hostname = meta.get("local-hostname").cloned();
+
+    // NoCloud meta-data may carry SSH public keys as `public-keys: ssh-rsa ...`
+    // (single value) or multiline `public-keys:\n  - ssh-rsa ...` entries.
+    // We capture any value whose key starts with "public-keys".
+    let ssh_public_keys: Vec<String> = meta
+        .iter()
+        .filter(|(k, _)| k.starts_with("public-keys") || k.starts_with("authorized-keys"))
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty() && (v.starts_with("ssh-") || v.starts_with("ecdsa-")))
+        .collect();
+
     Ok(DataSource {
         config,
         instance_id,
         local_hostname,
         seed_dir: dir.to_path_buf(),
         meta,
+        ssh_public_keys,
     })
 }
 
@@ -170,6 +186,36 @@ mod tests {
         let ds = probe(&d).unwrap();
         // Assert
         assert!(instance_id(&ds).starts_with("seed-"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn datasource_captures_public_keys_from_meta_data_aaa() {
+        // Arrange: meta-data with public-keys entry
+        let d = tmpdir("sshkeys");
+        fs::write(d.join("user-data"), "#cloud-config\nhostname: vm\n").unwrap();
+        fs::write(
+            d.join("meta-data"),
+            "instance-id: iid-ssh\npublic-keys: ssh-ed25519 AAAA test-meta-key\n",
+        )
+        .unwrap();
+        // Act
+        let ds = probe(&d).unwrap();
+        // Assert
+        assert_eq!(ds.ssh_public_keys, vec!["ssh-ed25519 AAAA test-meta-key"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn datasource_no_ssh_keys_when_meta_absent_aaa() {
+        // Arrange: meta-data without public-keys
+        let d = tmpdir("nosshkeys");
+        fs::write(d.join("user-data"), "#cloud-config\nhostname: vm\n").unwrap();
+        fs::write(d.join("meta-data"), "instance-id: iid-nk\n").unwrap();
+        // Act
+        let ds = probe(&d).unwrap();
+        // Assert
+        assert!(ds.ssh_public_keys.is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 }

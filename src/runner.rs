@@ -345,6 +345,10 @@ pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
             dt_overlays,
             rpi_config,
         } => configure_bootconfig(r, target, extra_args, dt_overlays, rpi_config),
+        Action::InjectSshKeys {
+            username,
+            public_keys,
+        } => inject_ssh_keys(r, username, public_keys),
         Action::DiskSetup {
             device,
             table_type,
@@ -726,6 +730,76 @@ fn configure_bootconfig_uboot(
         }
     }
     r.write_file(path, &out, Some("0644"))
+}
+
+/// Append SSH public keys to `~<username>/.ssh/authorized_keys`.
+///
+/// Creates the `.ssh` directory (mode 0700) and `authorized_keys` file
+/// (mode 0600) if they don't exist.  Appends only keys not already present
+/// (deduplication by exact line match).
+fn inject_ssh_keys(
+    r: &mut dyn Runner,
+    username: &str,
+    public_keys: &[String],
+) -> Result<(), RunnerError> {
+    if public_keys.is_empty() {
+        return Ok(());
+    }
+    // Sanitize username: only allow [a-z0-9_-].
+    if username.is_empty()
+        || username.len() > 32
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err(RunnerError::Io {
+            path: username.to_string(),
+            err: "invalid username for SSH key injection".into(),
+        });
+    }
+    let ssh_dir = format!("/home/{username}/.ssh");
+    let auth_keys_path = format!("{ssh_dir}/authorized_keys");
+
+    // Create .ssh dir if absent.
+    r.run(&[
+        "install".into(),
+        "-d".into(),
+        "-m".into(),
+        "0700".into(),
+        "-o".into(),
+        username.to_string(),
+        ssh_dir.clone(),
+    ])?;
+
+    // Read existing authorized_keys (may not exist yet).
+    let existing = r
+        .read_file(std::path::Path::new(&auth_keys_path))?
+        .unwrap_or_default();
+
+    // Append only keys not already present.
+    let mut out = existing.clone();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for key in public_keys {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if !existing.lines().any(|l| l.trim() == key) {
+            out.push_str(key);
+            out.push('\n');
+        }
+    }
+
+    r.write_file(std::path::Path::new(&auth_keys_path), &out, Some("0600"))?;
+    // Fix ownership.
+    let _ = r.run(&[
+        "chown".into(),
+        format!("{username}:{username}"),
+        auth_keys_path,
+    ]);
+    Ok(())
 }
 
 /// Partition a block device using `parted` (GPT) or `fdisk`/`sfdisk` (MBR).
@@ -1293,6 +1367,95 @@ mod tests {
         // Assert — valid device path accepted
         assert!(res.is_ok());
         assert!(r.commands.iter().any(|c| c[0] == "growpart"));
+    }
+
+    // ─── inject_ssh_keys tests ───────────────────────────────────────────────
+
+    #[test]
+    fn inject_ssh_keys_appends_to_authorized_keys_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::InjectSshKeys {
+                username: "alice".into(),
+                public_keys: vec!["ssh-ed25519 AAAA test-key-1".into()],
+            },
+        )
+        .unwrap();
+        // Assert
+        let path = Path::new("/home/alice/.ssh/authorized_keys");
+        let content = r.files.get(path).expect("authorized_keys not written");
+        assert!(
+            content.contains("ssh-ed25519 AAAA test-key-1"),
+            "key missing: {content}"
+        );
+        assert_eq!(r.modes.get(path).map(|s| s.as_str()), Some("0600"));
+    }
+
+    #[test]
+    fn inject_ssh_keys_deduplicates_aaa() {
+        // Arrange: existing authorized_keys already has the key
+        let mut r = FakeRunner::new();
+        r.seed(
+            "/home/bob/.ssh/authorized_keys",
+            "ssh-ed25519 AAAA existing\n",
+        );
+        // Act — inject same key again
+        apply_action(
+            &mut r,
+            &Action::InjectSshKeys {
+                username: "bob".into(),
+                public_keys: vec!["ssh-ed25519 AAAA existing".into()],
+            },
+        )
+        .unwrap();
+        // Assert — key appears exactly once
+        let path = Path::new("/home/bob/.ssh/authorized_keys");
+        let content = r.files.get(path).unwrap();
+        assert_eq!(
+            content.matches("ssh-ed25519 AAAA existing").count(),
+            1,
+            "duplicate key: {content}"
+        );
+    }
+
+    #[test]
+    fn inject_ssh_keys_rejects_invalid_username_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::InjectSshKeys {
+                username: "root/../etc/passwd".into(),
+                public_keys: vec!["ssh-ed25519 AAAA".into()],
+            },
+        );
+        // Assert
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn inject_ssh_keys_noop_on_empty_list_aaa() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::InjectSshKeys {
+                username: "carol".into(),
+                public_keys: vec![],
+            },
+        )
+        .unwrap();
+        // Assert — no commands run, no file written
+        assert!(
+            r.commands.is_empty(),
+            "unexpected commands: {:?}",
+            r.commands
+        );
     }
 
     // ─── disk_setup tests ────────────────────────────────────────────────────

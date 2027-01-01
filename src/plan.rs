@@ -117,6 +117,17 @@ pub enum Action {
         /// Extra key=value params for Raspberry Pi `/boot/config.txt`.
         rpi_config: Vec<(String, String)>,
     },
+    /// Inject SSH public keys (from datasource meta-data) into a user's
+    /// `authorized_keys` file.
+    ///
+    /// Keys sourced from ConfigDrive `public_keys` or NoCloud `public-keys`
+    /// meta-data are appended to `~<user>/.ssh/authorized_keys`.
+    InjectSshKeys {
+        /// Target username (the default user for the instance).
+        username: String,
+        /// SSH public key strings to append.
+        public_keys: Vec<String>,
+    },
     /// Partition a block device with `parted`/`sgdisk` (cloud-init `disk_setup`).
     DiskSetup {
         /// Target block device (e.g. `/dev/sda`, `/dev/mmcblk0`).
@@ -211,6 +222,14 @@ impl Action {
                 "configure bootconfig target={target} args={} overlays={}",
                 extra_args.join(" "),
                 dt_overlays.join(",")
+            ),
+            Action::InjectSshKeys {
+                username,
+                public_keys,
+            } => format!(
+                "inject {} ssh key(s) into {}/.ssh/authorized_keys",
+                public_keys.len(),
+                username
             ),
             Action::DiskSetup {
                 device,
@@ -333,6 +352,10 @@ mod tests {
                 password: Some("secret".into()),
                 hidden: false,
                 priority: 0,
+            },
+            Action::InjectSshKeys {
+                username: "ubuntu".into(),
+                public_keys: vec!["ssh-ed25519 AAAA".into()],
             },
             Action::DiskSetup {
                 device: "/dev/sda".into(),
