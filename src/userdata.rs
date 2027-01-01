@@ -77,6 +77,35 @@ pub struct Cmd {
     pub argv: Vec<String>,
 }
 
+/// A `network_interfaces:` entry — configure one interface at first boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkInterface {
+    /// Interface name (e.g. `eth0`, `wlan0`).
+    pub interface: String,
+    /// Static IPv4 CIDR, `"dhcp"`, or `"auto"`.
+    pub address: String,
+    /// Optional default gateway.
+    pub gateway: Option<String>,
+    /// DNS resolvers.
+    pub nameservers: Vec<String>,
+}
+
+/// `growpart:` configuration block — which device/partition to expand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrowPartConfig {
+    /// Block device (e.g. `/dev/sda` or `/dev/mmcblk0`).
+    pub device: String,
+    /// Partition number (1-based).
+    pub partition: u32,
+}
+
+/// `resizefs:` configuration — which device to resize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResizeFsConfig {
+    /// Device node or mount-point.
+    pub device: String,
+}
+
 /// Parsed `#cloud-config` document.
 #[derive(Debug, Clone, Default)]
 pub struct CloudConfig {
@@ -102,6 +131,8 @@ pub struct CloudConfig {
     pub package_upgrade: bool,
     /// `package_reboot_if_required:`.
     pub package_reboot_if_required: bool,
+    /// `packages:` — additional packages to install at first boot.
+    pub packages: Vec<String>,
     /// `write_files:` entries.
     pub write_files: Vec<WriteFile>,
     /// `runcmd:` entries (run once per instance, late).
@@ -110,6 +141,16 @@ pub struct CloudConfig {
     pub bootcmd: Vec<Cmd>,
     /// `ssh_deletekeys:` — regenerate host keys (we model as a flag).
     pub ssh_deletekeys: bool,
+    /// `ntp_servers:` — NTP pool servers to configure at first boot.
+    pub ntp_servers: Vec<String>,
+    /// `network_interfaces:` — network interface configuration list.
+    pub network_interfaces: Vec<NetworkInterface>,
+    /// `growpart:` — auto-expand a partition to fill available device space.
+    pub growpart: Option<GrowPartConfig>,
+    /// `resizefs:` — resize the root (or named) filesystem after growpart.
+    pub resizefs: Option<ResizeFsConfig>,
+    /// `final_message:` — banner logged after all modules run.
+    pub final_message: Option<String>,
     /// Raw extra keys kept for forward compatibility reporting.
     pub extra_keys: Vec<String>,
 }
@@ -127,10 +168,16 @@ struct RawDoc {
     package_update: Option<serde_yaml::Value>,
     package_upgrade: Option<serde_yaml::Value>,
     package_reboot_if_required: Option<serde_yaml::Value>,
+    packages: Option<serde_yaml::Value>,
     write_files: Option<serde_yaml::Value>,
     runcmd: Option<serde_yaml::Value>,
     bootcmd: Option<serde_yaml::Value>,
     ssh_deletekeys: Option<serde_yaml::Value>,
+    ntp_servers: Option<serde_yaml::Value>,
+    network_interfaces: Option<serde_yaml::Value>,
+    growpart: Option<serde_yaml::Value>,
+    resizefs: Option<serde_yaml::Value>,
+    final_message: Option<serde_yaml::Value>,
     #[serde(flatten)]
     rest: BTreeMap<String, serde_yaml::Value>,
 }
@@ -373,6 +420,85 @@ fn parse_cmd_list(v: &serde_yaml::Value, key: &str) -> Result<Vec<Cmd>, UserData
     }
 }
 
+/// Parse a `network_interfaces:` list.
+fn parse_network_interfaces(v: &serde_yaml::Value) -> Result<Vec<NetworkInterface>, UserDataError> {
+    let seq = match v {
+        serde_yaml::Value::Sequence(s) => s,
+        serde_yaml::Value::Null => return Ok(Vec::new()),
+        _ => {
+            return Err(UserDataError::Field(
+                "network_interfaces: expected sequence".into(),
+            ))
+        }
+    };
+    let mut out = Vec::new();
+    for item in seq {
+        let m = match item {
+            serde_yaml::Value::Mapping(m) => m,
+            _ => return Err(UserDataError::Field("network_interfaces: bad entry".into())),
+        };
+        let get = |k: &str| m.get(serde_yaml::Value::String(k.into()));
+        let interface = get("interface")
+            .map(yaml_to_string)
+            .transpose()?
+            .ok_or_else(|| {
+                UserDataError::Field("network_interfaces entry missing 'interface'".into())
+            })?;
+        let address = get("address")
+            .map(yaml_to_string)
+            .transpose()?
+            .unwrap_or_else(|| "dhcp".into());
+        let gateway = get("gateway").map(yaml_to_string).transpose()?;
+        let nameservers = get("nameservers")
+            .map(yaml_to_string_vec)
+            .transpose()?
+            .unwrap_or_default();
+        out.push(NetworkInterface {
+            interface,
+            address,
+            gateway,
+            nameservers,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse a `growpart:` mapping.
+fn parse_growpart(v: &serde_yaml::Value) -> Result<GrowPartConfig, UserDataError> {
+    let m = match v {
+        serde_yaml::Value::Mapping(m) => m,
+        _ => return Err(UserDataError::Field("growpart: expected mapping".into())),
+    };
+    let get = |k: &str| m.get(serde_yaml::Value::String(k.into()));
+    let device = get("device")
+        .map(yaml_to_string)
+        .transpose()?
+        .ok_or_else(|| UserDataError::Field("growpart missing 'device'".into()))?;
+    let partition = get("partition")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .unwrap_or(1);
+    Ok(GrowPartConfig { device, partition })
+}
+
+/// Parse a `resizefs:` mapping or string.
+fn parse_resizefs(v: &serde_yaml::Value) -> Result<ResizeFsConfig, UserDataError> {
+    match v {
+        serde_yaml::Value::String(s) => Ok(ResizeFsConfig { device: s.clone() }),
+        serde_yaml::Value::Mapping(m) => {
+            let get = |k: &str| m.get(serde_yaml::Value::String(k.into()));
+            let device = get("device")
+                .map(yaml_to_string)
+                .transpose()?
+                .ok_or_else(|| UserDataError::Field("resizefs missing 'device'".into()))?;
+            Ok(ResizeFsConfig { device })
+        }
+        _ => Err(UserDataError::Field(
+            "resizefs: expected string or mapping".into(),
+        )),
+    }
+}
+
 /// Parse a `#cloud-config` document from a string.
 ///
 /// The document must begin with the `#cloud-config` header line (comments and
@@ -450,6 +576,12 @@ pub fn parse_cloud_config(text: &str) -> Result<CloudConfig, UserDataError> {
         .map(|v| yaml_to_bool(v, "package_reboot_if_required"))
         .transpose()?
         .unwrap_or(false);
+    cfg.packages = raw
+        .packages
+        .as_ref()
+        .map(yaml_to_string_vec)
+        .transpose()?
+        .unwrap_or_default();
     cfg.write_files = raw
         .write_files
         .as_ref()
@@ -474,6 +606,21 @@ pub fn parse_cloud_config(text: &str) -> Result<CloudConfig, UserDataError> {
         .map(|v| yaml_to_bool(v, "ssh_deletekeys"))
         .transpose()?
         .unwrap_or(false);
+    cfg.ntp_servers = raw
+        .ntp_servers
+        .as_ref()
+        .map(yaml_to_string_vec)
+        .transpose()?
+        .unwrap_or_default();
+    cfg.network_interfaces = raw
+        .network_interfaces
+        .as_ref()
+        .map(parse_network_interfaces)
+        .transpose()?
+        .unwrap_or_default();
+    cfg.growpart = raw.growpart.as_ref().map(parse_growpart).transpose()?;
+    cfg.resizefs = raw.resizefs.as_ref().map(parse_resizefs).transpose()?;
+    cfg.final_message = raw.final_message.as_ref().map(yaml_to_string).transpose()?;
     cfg.extra_keys = raw.rest.keys().cloned().collect();
     Ok(cfg)
 }
@@ -595,5 +742,106 @@ package_update: true
         let v = split_shell_words("echo 'a b' \"c d\" e\\ f");
         // Assert
         assert_eq!(v, vec!["echo", "a b", "c d", "e f"]);
+    }
+
+    #[test]
+    fn parses_packages_list() {
+        // Arrange
+        let doc = "#cloud-config\npackages:\n  - curl\n  - git\n  - build-essential\n";
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.packages, vec!["curl", "git", "build-essential"]);
+    }
+
+    #[test]
+    fn parses_ntp_servers() {
+        // Arrange
+        let doc = "#cloud-config\nntp_servers:\n  - 0.pool.ntp.org\n  - 1.pool.ntp.org\n";
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.ntp_servers, vec!["0.pool.ntp.org", "1.pool.ntp.org"]);
+    }
+
+    #[test]
+    fn parses_network_interfaces_dhcp() {
+        // Arrange
+        let doc = r#"#cloud-config
+network_interfaces:
+  - interface: eth0
+    address: dhcp
+"#;
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.network_interfaces.len(), 1);
+        assert_eq!(cfg.network_interfaces[0].interface, "eth0");
+        assert_eq!(cfg.network_interfaces[0].address, "dhcp");
+        assert!(cfg.network_interfaces[0].gateway.is_none());
+    }
+
+    #[test]
+    fn parses_network_interfaces_static() {
+        // Arrange
+        let doc = r#"#cloud-config
+network_interfaces:
+  - interface: eth0
+    address: "10.0.0.5/24"
+    gateway: "10.0.0.1"
+    nameservers:
+      - "8.8.8.8"
+      - "1.1.1.1"
+"#;
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        let iface = &cfg.network_interfaces[0];
+        assert_eq!(iface.address, "10.0.0.5/24");
+        assert_eq!(iface.gateway.as_deref(), Some("10.0.0.1"));
+        assert_eq!(iface.nameservers, vec!["8.8.8.8", "1.1.1.1"]);
+    }
+
+    #[test]
+    fn parses_growpart_and_resizefs() {
+        // Arrange
+        let doc = r#"#cloud-config
+growpart:
+  device: /dev/sda
+  partition: 1
+resizefs:
+  device: /dev/sda1
+"#;
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        let gp = cfg.growpart.unwrap();
+        assert_eq!(gp.device, "/dev/sda");
+        assert_eq!(gp.partition, 1);
+        let rf = cfg.resizefs.unwrap();
+        assert_eq!(rf.device, "/dev/sda1");
+    }
+
+    #[test]
+    fn parses_resizefs_shorthand_string() {
+        // Arrange
+        let doc = "#cloud-config\nresizefs: /dev/mmcblk0p1\n";
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.resizefs.unwrap().device, "/dev/mmcblk0p1");
+    }
+
+    #[test]
+    fn parses_final_message() {
+        // Arrange
+        let doc = "#cloud-config\nfinal_message: \"SigmaOS first-boot complete\"\n";
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(
+            cfg.final_message.as_deref(),
+            Some("SigmaOS first-boot complete")
+        );
     }
 }

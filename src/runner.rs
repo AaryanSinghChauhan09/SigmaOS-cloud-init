@@ -261,8 +261,112 @@ pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
                 Some("0644"),
             )
         }
+        Action::InstallPackages { packages } => {
+            if packages.is_empty() {
+                return Ok(());
+            }
+            let mut argv = vec!["apt-get".into(), "install".into(), "-y".into()];
+            argv.extend(packages.iter().cloned());
+            r.run(&argv).map(|_| ())
+        }
+        Action::GrowPart { device, partition } => {
+            // growpart /dev/sda 1  — expands the partition to fill the device.
+            r.run(&["growpart".into(), device.clone(), partition.to_string()])
+                .map(|_| ())
+        }
+        Action::ResizeFs { device } => {
+            // resize2fs detects the fs type via blkid; use partprobe first.
+            let _ = r.run(&["partprobe".into(), device.clone()]);
+            r.run(&["resize2fs".into(), device.clone()]).map(|_| ())
+        }
+        Action::ConfigureNtp { servers } => configure_ntp(r, servers),
+        Action::ConfigureNetworkInterface {
+            interface,
+            address,
+            gateway,
+            nameservers,
+        } => configure_network_interface(r, interface, address, gateway.as_deref(), nameservers),
+        Action::FinalMessage { message } => {
+            // Write to /run/cloud-init/result.json and log via logger.
+            let result_path = "/run/sigmaos-cloud-init/result.json";
+            let json = format!(
+                "{{\"status\":\"done\",\"message\":{}}}\n",
+                serde_json::to_string(message).unwrap_or_else(|_| format!("\"{message}\""))
+            );
+            r.write_file(Path::new(result_path), &json, Some("0644"))?;
+            let _ = r.run(&[
+                "logger".into(),
+                "-t".into(),
+                "sigmaos-cloud-init".into(),
+                message.clone(),
+            ]);
+            Ok(())
+        }
         Action::Skipped { .. } => Ok(()),
     }
+}
+
+/// Write a systemd-timesyncd drop-in with pinned NTP servers.
+fn configure_ntp(r: &mut dyn Runner, servers: &[String]) -> Result<(), RunnerError> {
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let dropin = "/etc/systemd/timesyncd.conf.d/50-sigmaos-cloud-init.conf";
+    let content = format!("[Time]\nNTP={}\n", servers.join(" "));
+    r.write_file(Path::new(dropin), &content, Some("0644"))?;
+    // Restart timesyncd when it's available; ignore failure (may not be running).
+    let _ = r.run(&[
+        "systemctl".into(),
+        "restart".into(),
+        "systemd-timesyncd.service".into(),
+    ]);
+    Ok(())
+}
+
+/// Write a systemd-networkd `.network` drop-in for an interface.
+fn configure_network_interface(
+    r: &mut dyn Runner,
+    interface: &str,
+    address: &str,
+    gateway: Option<&str>,
+    nameservers: &[String],
+) -> Result<(), RunnerError> {
+    // Sanitize interface name: only allow alphanumeric, hyphen, underscore, wildcard.
+    if interface.is_empty()
+        || interface.len() > 15
+        || !interface
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '*' || c == '@')
+    {
+        return Err(RunnerError::Io {
+            path: interface.to_string(),
+            err: "invalid interface name".into(),
+        });
+    }
+    // Safe filename: replace * with wildcard.
+    let fname = interface.replace('*', "wildcard");
+    let dropin = format!("/etc/systemd/network/60-sigmaos-cloud-init-{fname}.network");
+
+    let mut content = format!("[Match]\nName={interface}\n\n[Network]\n");
+
+    let addr_lower = address.to_lowercase();
+    if addr_lower == "dhcp" || addr_lower == "auto" {
+        content.push_str("DHCP=yes\n");
+    } else {
+        // Treat as static address/CIDR.
+        content.push_str(&format!("Address={address}\n"));
+        if let Some(gw) = gateway {
+            content.push_str(&format!("Gateway={gw}\n"));
+        }
+        if !nameservers.is_empty() {
+            content.push_str(&format!("DNS={}\n", nameservers.join(" ")));
+        }
+    }
+
+    r.write_file(Path::new(&dropin), &content, Some("0644"))?;
+    // Signal networkd to pick up the new drop-in; ignore failure.
+    let _ = r.run(&["networkctl".into(), "reload".into()]);
+    Ok(())
 }
 
 /// Regenerate the managed block of `/etc/hosts` (127.0.1.1 fqdn hostname).
@@ -392,5 +496,139 @@ mod tests {
             ))
             .unwrap();
         assert!(c.contains("PasswordAuthentication no"));
+    }
+
+    #[test]
+    fn apply_install_packages_uses_apt_get() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::InstallPackages {
+                packages: vec!["curl".into(), "git".into()],
+            },
+        )
+        .unwrap();
+        // Assert — apt-get install -y curl git
+        assert_eq!(r.commands.len(), 1);
+        assert_eq!(r.commands[0][0], "apt-get");
+        assert_eq!(r.commands[0][1], "install");
+        assert!(r.commands[0].contains(&"curl".to_string()));
+        assert!(r.commands[0].contains(&"git".to_string()));
+    }
+
+    #[test]
+    fn apply_install_packages_noop_on_empty_list() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(&mut r, &Action::InstallPackages { packages: vec![] }).unwrap();
+        // Assert — no commands run
+        assert!(r.commands.is_empty());
+    }
+
+    #[test]
+    fn apply_configure_ntp_writes_dropin() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::ConfigureNtp {
+                servers: vec!["0.pool.ntp.org".into(), "1.pool.ntp.org".into()],
+            },
+        )
+        .unwrap();
+        // Assert
+        let path = Path::new("/etc/systemd/timesyncd.conf.d/50-sigmaos-cloud-init.conf");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("[Time]"));
+        assert!(c.contains("0.pool.ntp.org"));
+        assert!(c.contains("1.pool.ntp.org"));
+    }
+
+    #[test]
+    fn apply_configure_network_dhcp_writes_networkd_unit() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::ConfigureNetworkInterface {
+                interface: "eth0".into(),
+                address: "dhcp".into(),
+                gateway: None,
+                nameservers: vec![],
+            },
+        )
+        .unwrap();
+        // Assert
+        let path = Path::new("/etc/systemd/network/60-sigmaos-cloud-init-eth0.network");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("[Match]"));
+        assert!(c.contains("Name=eth0"));
+        assert!(c.contains("DHCP=yes"));
+    }
+
+    #[test]
+    fn apply_configure_network_static_includes_address_gateway_dns() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::ConfigureNetworkInterface {
+                interface: "eth0".into(),
+                address: "192.168.1.10/24".into(),
+                gateway: Some("192.168.1.1".into()),
+                nameservers: vec!["8.8.8.8".into()],
+            },
+        )
+        .unwrap();
+        // Assert
+        let path = Path::new("/etc/systemd/network/60-sigmaos-cloud-init-eth0.network");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("Address=192.168.1.10/24"));
+        assert!(c.contains("Gateway=192.168.1.1"));
+        assert!(c.contains("DNS=8.8.8.8"));
+    }
+
+    #[test]
+    fn apply_configure_network_rejects_invalid_interface() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        let res = apply_action(
+            &mut r,
+            &Action::ConfigureNetworkInterface {
+                interface: "../etc/passwd".into(),
+                address: "dhcp".into(),
+                gateway: None,
+                nameservers: vec![],
+            },
+        );
+        // Assert — must fail, not write the file
+        assert!(res.is_err());
+        assert!(r.files.is_empty());
+    }
+
+    #[test]
+    fn apply_final_message_writes_result_json() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::FinalMessage {
+                message: "cloud-init complete".into(),
+            },
+        )
+        .unwrap();
+        // Assert
+        let path = Path::new("/run/sigmaos-cloud-init/result.json");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("\"status\":\"done\""));
+        assert!(c.contains("cloud-init complete"));
     }
 }

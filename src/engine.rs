@@ -235,6 +235,67 @@ impl<'a> Engine<'a> {
             None,
         ));
 
+        // cc_packages — install packages at first boot (after update/upgrade).
+        let pkg_install_actions: Vec<Action> = if cfg.packages.is_empty() {
+            Vec::new()
+        } else {
+            vec![Action::InstallPackages {
+                packages: cfg.packages.clone(),
+            }]
+        };
+        out.push(("cc_packages", pkg_install_actions, None));
+
+        // cc_ntp — configure NTP servers.
+        let ntp_actions: Vec<Action> = if cfg.ntp_servers.is_empty() {
+            Vec::new()
+        } else {
+            vec![Action::ConfigureNtp {
+                servers: cfg.ntp_servers.clone(),
+            }]
+        };
+        out.push(("cc_ntp", ntp_actions, None));
+
+        // cc_network_config — configure network interfaces.
+        let net_actions: Vec<Action> = cfg
+            .network_interfaces
+            .iter()
+            .map(|iface| Action::ConfigureNetworkInterface {
+                interface: iface.interface.clone(),
+                address: iface.address.clone(),
+                gateway: iface.gateway.clone(),
+                nameservers: iface.nameservers.clone(),
+            })
+            .collect();
+        out.push(("cc_network_config", net_actions, None));
+
+        // cc_growpart — expand partition to fill device (e.g. after flash to SD card).
+        let growpart_actions: Vec<Action> = match &cfg.growpart {
+            Some(gp) => vec![Action::GrowPart {
+                device: gp.device.clone(),
+                partition: gp.partition,
+            }],
+            None => Vec::new(),
+        };
+        out.push(("cc_growpart", growpart_actions, None));
+
+        // cc_resizefs — resize filesystem after growpart.
+        let resizefs_actions: Vec<Action> = match &cfg.resizefs {
+            Some(rf) => vec![Action::ResizeFs {
+                device: rf.device.clone(),
+            }],
+            None => Vec::new(),
+        };
+        out.push(("cc_resizefs", resizefs_actions, None));
+
+        // cc_final_message — log completion banner.
+        let final_actions: Vec<Action> = match &cfg.final_message {
+            Some(msg) => vec![Action::FinalMessage {
+                message: msg.clone(),
+            }],
+            None => Vec::new(),
+        };
+        out.push(("cc_final_message", final_actions, None));
+
         Ok(out)
     }
 
@@ -554,6 +615,94 @@ mod tests {
         let res = e.apply(&cfg);
         // Assert
         assert!(res.is_err());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_installs_packages() {
+        // Arrange
+        let cfg = parse_cloud_config("#cloud-config\npackages:\n  - curl\n  - wget\n").unwrap();
+        let (mut r, state, iid) = engine_with("pkg", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — apt-get install -y curl wget was run
+        let cmds: Vec<String> = r.commands.iter().map(|c| c.join(" ")).collect();
+        assert!(cmds
+            .iter()
+            .any(|c| c.contains("apt-get install") && c.contains("curl")));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_configures_ntp() {
+        // Arrange
+        let cfg = parse_cloud_config("#cloud-config\nntp_servers:\n  - ntp.ubuntu.com\n").unwrap();
+        let (mut r, state, iid) = engine_with("ntp", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — timesyncd drop-in written
+        let dropin = Path::new("/etc/systemd/timesyncd.conf.d/50-sigmaos-cloud-init.conf");
+        let c = r.files.get(dropin).unwrap();
+        assert!(c.contains("ntp.ubuntu.com"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_configures_network_dhcp() {
+        // Arrange
+        let cfg = parse_cloud_config(
+            "#cloud-config\nnetwork_interfaces:\n  - interface: eth0\n    address: dhcp\n",
+        )
+        .unwrap();
+        let (mut r, state, iid) = engine_with("net", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — networkd .network file written
+        let p = Path::new("/etc/systemd/network/60-sigmaos-cloud-init-eth0.network");
+        let c = r.files.get(p).unwrap();
+        assert!(c.contains("DHCP=yes"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_growpart_and_resizefs_plan() {
+        // Arrange
+        let cfg = parse_cloud_config(
+            "#cloud-config\ngrowpart:\n  device: /dev/mmcblk0\n  partition: 1\nresizefs: /dev/mmcblk0p1\n",
+        )
+        .unwrap();
+        let (mut r, state, iid) = engine_with("gp", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        let reports = e.plan(&cfg).unwrap();
+        // Assert
+        let gp = reports.iter().find(|r| r.module == "cc_growpart").unwrap();
+        assert!(gp.actions.iter().any(|a| matches!(a,
+            Action::GrowPart { device, partition } if device == "/dev/mmcblk0" && *partition == 1
+        )));
+        let rf = reports.iter().find(|r| r.module == "cc_resizefs").unwrap();
+        assert!(rf.actions.iter().any(|a| matches!(a,
+            Action::ResizeFs { device } if device == "/dev/mmcblk0p1"
+        )));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_final_message() {
+        // Arrange
+        let cfg =
+            parse_cloud_config("#cloud-config\nfinal_message: \"first boot done\"\n").unwrap();
+        let (mut r, state, iid) = engine_with("fm", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — result.json written
+        let p = Path::new("/run/sigmaos-cloud-init/result.json");
+        let c = r.files.get(p).unwrap();
+        assert!(c.contains("first boot done"));
         let _ = std::fs::remove_dir_all(&state);
     }
 }

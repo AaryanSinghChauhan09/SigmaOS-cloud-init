@@ -50,6 +50,44 @@ pub enum Action {
         /// `true` → yes, `false` → no.
         enabled: bool,
     },
+    /// Install one or more packages via the distro package manager.
+    InstallPackages {
+        /// Package names to install.
+        packages: Vec<String>,
+    },
+    /// Expand a block device partition to fill available space (`growpart`).
+    GrowPart {
+        /// Block device (e.g. `/dev/sda` or `/dev/mmcblk0`).
+        device: String,
+        /// Partition number (1-based).
+        partition: u32,
+    },
+    /// Resize the filesystem on a device to fill the partition.
+    ResizeFs {
+        /// Device or mount-point to resize.
+        device: String,
+    },
+    /// Configure NTP servers in the system timesyncd/chrony drop-in.
+    ConfigureNtp {
+        /// NTP server hostnames/IPs.
+        servers: Vec<String>,
+    },
+    /// Configure a network interface via a systemd-networkd `.network` drop-in.
+    ConfigureNetworkInterface {
+        /// Interface name (e.g. `eth0`, `wlan0`, `*`).
+        interface: String,
+        /// Static IPv4 CIDR, or `"dhcp"` / `"auto"`.
+        address: String,
+        /// Optional default gateway.
+        gateway: Option<String>,
+        /// DNS resolvers to write.
+        nameservers: Vec<String>,
+    },
+    /// Write the cloud-init completion banner to the system log.
+    FinalMessage {
+        /// Banner text.
+        message: String,
+    },
     /// Skip marker: module intentionally did nothing.
     Skipped {
         /// Reason.
@@ -74,6 +112,32 @@ impl Action {
                     if *enabled { "yes" } else { "no" }
                 )
             }
+            Action::InstallPackages { packages } => {
+                format!("install packages: {}", packages.join(", "))
+            }
+            Action::GrowPart { device, partition } => {
+                format!("growpart {device} {partition}")
+            }
+            Action::ResizeFs { device } => format!("resize2fs {device}"),
+            Action::ConfigureNtp { servers } => format!("ntp servers: {}", servers.join(", ")),
+            Action::ConfigureNetworkInterface {
+                interface,
+                address,
+                gateway,
+                nameservers,
+            } => {
+                let gw = gateway
+                    .as_deref()
+                    .map(|g| format!(" gateway={g}"))
+                    .unwrap_or_default();
+                let dns = if nameservers.is_empty() {
+                    String::new()
+                } else {
+                    format!(" dns={}", nameservers.join(","))
+                };
+                format!("configure network {interface} address={address}{gw}{dns}")
+            }
+            Action::FinalMessage { message } => format!("final message: {message}"),
             Action::Skipped { reason } => format!("skip: {reason}"),
         }
     }
@@ -146,6 +210,28 @@ mod tests {
             },
             Action::RegenerateSshHostKeys,
             Action::SetSshPasswordAuth { enabled: false },
+            Action::InstallPackages {
+                packages: vec!["curl".into()],
+            },
+            Action::GrowPart {
+                device: "/dev/sda".into(),
+                partition: 1,
+            },
+            Action::ResizeFs {
+                device: "/dev/sda1".into(),
+            },
+            Action::ConfigureNtp {
+                servers: vec!["pool.ntp.org".into()],
+            },
+            Action::ConfigureNetworkInterface {
+                interface: "eth0".into(),
+                address: "dhcp".into(),
+                gateway: None,
+                nameservers: vec![],
+            },
+            Action::FinalMessage {
+                message: "done".into(),
+            },
             Action::Skipped { reason: "r".into() },
         ];
         // Act + Assert — every variant must produce a non-empty description.
