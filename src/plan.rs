@@ -88,6 +88,17 @@ pub enum Action {
         /// Banner text.
         message: String,
     },
+    /// Configure Wi-Fi networks via wpa_supplicant.conf.
+    ConfigureWifi {
+        /// SSID to connect to.
+        ssid: String,
+        /// Passphrase/PSK (absent for open networks).
+        password: Option<String>,
+        /// Scan for hidden SSID.
+        hidden: bool,
+        /// wpa_supplicant network priority.
+        priority: i32,
+    },
     /// Skip marker: module intentionally did nothing.
     Skipped {
         /// Reason.
@@ -138,6 +149,17 @@ impl Action {
                 format!("configure network {interface} address={address}{gw}{dns}")
             }
             Action::FinalMessage { message } => format!("final message: {message}"),
+            Action::ConfigureWifi {
+                ssid,
+                password,
+                hidden,
+                ..
+            } => format!(
+                "configure wifi ssid='{}' auth={} hidden={}",
+                ssid,
+                if password.is_some() { "wpa2" } else { "open" },
+                hidden
+            ),
             Action::Skipped { reason } => format!("skip: {reason}"),
         }
     }
@@ -231,6 +253,12 @@ mod tests {
             },
             Action::FinalMessage {
                 message: "done".into(),
+            },
+            Action::ConfigureWifi {
+                ssid: "MyNet".into(),
+                password: Some("secret".into()),
+                hidden: false,
+                priority: 0,
             },
             Action::Skipped { reason: "r".into() },
         ];

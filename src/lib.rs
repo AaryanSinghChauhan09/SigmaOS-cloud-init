@@ -24,7 +24,7 @@ pub use plan::{plan_json, plan_text, Action, ModuleReport};
 pub use runner::{apply_action, FakeRunner, Runner, RunnerError, SysRunner};
 pub use userdata::{
     load_user_data, parse_cloud_config, split_shell_words, CloudConfig, Cmd, GrowPartConfig,
-    NetworkInterface, ResizeFsConfig, UserConfig, UserDataError, WriteFile,
+    NetworkInterface, ResizeFsConfig, UserConfig, UserDataError, WifiNetwork, WriteFile,
 };
 
 /// Top-level facade: probe a datasource and run the engine.

@@ -302,6 +302,12 @@ pub fn apply_action(r: &mut dyn Runner, a: &Action) -> Result<(), RunnerError> {
             ]);
             Ok(())
         }
+        Action::ConfigureWifi {
+            ssid,
+            password,
+            hidden,
+            priority,
+        } => configure_wifi(r, ssid, password.as_deref(), *hidden, *priority),
         Action::Skipped { .. } => Ok(()),
     }
 }
@@ -321,6 +327,64 @@ fn configure_ntp(r: &mut dyn Runner, servers: &[String]) -> Result<(), RunnerErr
         "systemd-timesyncd.service".into(),
     ]);
     Ok(())
+}
+
+/// Append a wpa_supplicant `network {}` block to `/etc/wpa_supplicant/wpa_supplicant.conf`.
+///
+/// The file is created with a global header if absent.  Duplicate SSIDs are
+/// not deduplicated — wpa_supplicant connects to the first matching network,
+/// and a fresh install has an empty file, so appending is safe for first-boot.
+fn configure_wifi(
+    r: &mut dyn Runner,
+    ssid: &str,
+    password: Option<&str>,
+    hidden: bool,
+    priority: i32,
+) -> Result<(), RunnerError> {
+    // wpa_supplicant.conf must not be world-readable (contains PSK).
+    let conf_path = Path::new("/etc/wpa_supplicant/wpa_supplicant.conf");
+    let existing = r.read_file(conf_path)?.unwrap_or_default();
+    let header = if existing.is_empty() {
+        "ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\nupdate_config=1\ncountry=00\n\n"
+            .to_string()
+    } else {
+        existing
+    };
+    // Escape SSID and PSK: double-quote strings that need quoting.
+    // wpa_supplicant accepts raw strings in double-quotes; backslash and
+    // double-quote inside must be escaped.
+    let escaped_ssid = wpa_escape(ssid);
+    let network_block = match password {
+        Some(psk) => {
+            let escaped_psk = wpa_escape(psk);
+            format!(
+                "network={{\n\tssid=\"{escaped_ssid}\"\n\tpsk=\"{escaped_psk}\"\n\tkey_mgmt=WPA-PSK\n\tscan_ssid={scan}\n\tpriority={priority}\n}}\n\n",
+                scan = if hidden { 1 } else { 0 }
+            )
+        }
+        None => {
+            format!(
+                "network={{\n\tssid=\"{escaped_ssid}\"\n\tkey_mgmt=NONE\n\tscan_ssid={scan}\n\tpriority={priority}\n}}\n\n",
+                scan = if hidden { 1 } else { 0 }
+            )
+        }
+    };
+    let content = format!("{header}{network_block}");
+    // Mode 0600: PSK must not be world-readable.
+    r.write_file(conf_path, &content, Some("0600"))?;
+    // Reload wpa_supplicant if it's running; ignore failure (may not be active).
+    let _ = r.run(&[
+        "wpa_cli".into(),
+        "-i".into(),
+        "wlan0".into(),
+        "reconfigure".into(),
+    ]);
+    Ok(())
+}
+
+/// Escape a string for wpa_supplicant double-quoted values.
+fn wpa_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Write a systemd-networkd `.network` drop-in for an interface.
@@ -630,5 +694,81 @@ mod tests {
         let c = r.files.get(path).unwrap();
         assert!(c.contains("\"status\":\"done\""));
         assert!(c.contains("cloud-init complete"));
+    }
+
+    #[test]
+    fn apply_configure_wifi_wpa2_writes_conf() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::ConfigureWifi {
+                ssid: "HomeNet".into(),
+                password: Some("mysecret".into()),
+                hidden: false,
+                priority: 5,
+            },
+        )
+        .unwrap();
+        // Assert
+        let path = Path::new("/etc/wpa_supplicant/wpa_supplicant.conf");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("ctrl_interface=DIR=/var/run/wpa_supplicant"));
+        assert!(c.contains(r#"ssid="HomeNet""#));
+        assert!(c.contains(r#"psk="mysecret""#));
+        assert!(c.contains("key_mgmt=WPA-PSK"));
+        assert!(c.contains("scan_ssid=0"));
+        assert!(c.contains("priority=5"));
+        // Must be mode 0600 (PSK in file)
+        assert_eq!(r.modes.get(path).map(|s| s.as_str()), Some("0600"));
+    }
+
+    #[test]
+    fn apply_configure_wifi_open_hidden_uses_key_mgmt_none() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        // Act
+        apply_action(
+            &mut r,
+            &Action::ConfigureWifi {
+                ssid: "CorpHidden".into(),
+                password: None,
+                hidden: true,
+                priority: 0,
+            },
+        )
+        .unwrap();
+        // Assert
+        let path = Path::new("/etc/wpa_supplicant/wpa_supplicant.conf");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("key_mgmt=NONE"));
+        assert!(c.contains("scan_ssid=1"));
+    }
+
+    #[test]
+    fn apply_configure_wifi_appends_to_existing_conf() {
+        // Arrange
+        let mut r = FakeRunner::new();
+        r.seed(
+            "/etc/wpa_supplicant/wpa_supplicant.conf",
+            "ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev\nupdate_config=1\ncountry=00\n\n",
+        );
+        // Act
+        apply_action(
+            &mut r,
+            &Action::ConfigureWifi {
+                ssid: "NewNet".into(),
+                password: Some("pass".into()),
+                hidden: false,
+                priority: 1,
+            },
+        )
+        .unwrap();
+        // Assert — original header preserved, new network appended
+        let path = Path::new("/etc/wpa_supplicant/wpa_supplicant.conf");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("ctrl_interface=DIR=/var/run/wpa_supplicant"));
+        assert!(c.contains(r#"ssid="NewNet""#));
     }
 }

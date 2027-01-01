@@ -296,6 +296,19 @@ impl<'a> Engine<'a> {
         };
         out.push(("cc_final_message", final_actions, None));
 
+        // cc_wifi — configure Wi-Fi networks via wpa_supplicant.
+        let wifi_actions: Vec<Action> = cfg
+            .wifi_networks
+            .iter()
+            .map(|net| Action::ConfigureWifi {
+                ssid: net.ssid.clone(),
+                password: net.password.clone(),
+                hidden: net.hidden,
+                priority: net.priority,
+            })
+            .collect();
+        out.push(("cc_wifi", wifi_actions, None));
+
         Ok(out)
     }
 
@@ -703,6 +716,25 @@ mod tests {
         let p = Path::new("/run/sigmaos-cloud-init/result.json");
         let c = r.files.get(p).unwrap();
         assert!(c.contains("first boot done"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn engine_configures_wifi() {
+        // Arrange
+        let cfg = parse_cloud_config(
+            "#cloud-config\nwifi_networks:\n  - ssid: TestNet\n    password: secret\n",
+        )
+        .unwrap();
+        let (mut r, state, iid) = engine_with("wifi", &[]);
+        let mut e = Engine::new(&mut r, state.clone(), iid);
+        // Act
+        e.apply(&cfg).unwrap();
+        // Assert — wpa_supplicant.conf written
+        let path = Path::new("/etc/wpa_supplicant/wpa_supplicant.conf");
+        let c = r.files.get(path).unwrap();
+        assert!(c.contains("TestNet"));
+        assert!(c.contains("secret"));
         let _ = std::fs::remove_dir_all(&state);
     }
 }

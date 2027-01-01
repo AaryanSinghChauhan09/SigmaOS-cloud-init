@@ -106,6 +106,21 @@ pub struct ResizeFsConfig {
     pub device: String,
 }
 
+/// A `wifi_networks:` entry — join a Wi-Fi network at first boot.
+///
+/// Generates a wpa_supplicant network block (WPA2-Personal) or an
+/// iwd `.8021x` profile for open networks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    /// SSID (network name).
+    pub ssid: String,
+    /// Pre-shared key / passphrase (absent for open networks).
+    pub password: Option<String>,
+    /// Whether the SSID is hidden (scan_ssid=1 in wpa_supplicant).
+    pub hidden: bool,
+    /// Priority (higher = preferred). Default 0.
+    pub priority: i32,
+}
 /// Parsed `#cloud-config` document.
 #[derive(Debug, Clone, Default)]
 pub struct CloudConfig {
@@ -145,6 +160,8 @@ pub struct CloudConfig {
     pub ntp_servers: Vec<String>,
     /// `network_interfaces:` — network interface configuration list.
     pub network_interfaces: Vec<NetworkInterface>,
+    /// `wifi_networks:` — Wi-Fi networks to configure at first boot via wpa_supplicant.
+    pub wifi_networks: Vec<WifiNetwork>,
     /// `growpart:` — auto-expand a partition to fill available device space.
     pub growpart: Option<GrowPartConfig>,
     /// `resizefs:` — resize the root (or named) filesystem after growpart.
@@ -175,6 +192,7 @@ struct RawDoc {
     ssh_deletekeys: Option<serde_yaml::Value>,
     ntp_servers: Option<serde_yaml::Value>,
     network_interfaces: Option<serde_yaml::Value>,
+    wifi_networks: Option<serde_yaml::Value>,
     growpart: Option<serde_yaml::Value>,
     resizefs: Option<serde_yaml::Value>,
     final_message: Option<serde_yaml::Value>,
@@ -499,6 +517,52 @@ fn parse_resizefs(v: &serde_yaml::Value) -> Result<ResizeFsConfig, UserDataError
     }
 }
 
+/// Parse a `wifi_networks:` list.
+fn parse_wifi_networks(v: &serde_yaml::Value) -> Result<Vec<WifiNetwork>, UserDataError> {
+    let seq = match v {
+        serde_yaml::Value::Sequence(s) => s,
+        serde_yaml::Value::Null => return Ok(Vec::new()),
+        _ => {
+            return Err(UserDataError::Field(
+                "wifi_networks: expected sequence".into(),
+            ))
+        }
+    };
+    let mut out = Vec::new();
+    for item in seq {
+        let m = match item {
+            serde_yaml::Value::Mapping(m) => m,
+            _ => return Err(UserDataError::Field("wifi_networks: bad entry".into())),
+        };
+        let get = |k: &str| m.get(serde_yaml::Value::String(k.into()));
+        let ssid = get("ssid")
+            .map(yaml_to_string)
+            .transpose()?
+            .ok_or_else(|| UserDataError::Field("wifi_networks entry missing 'ssid'".into()))?;
+        if ssid.is_empty() || ssid.len() > 32 {
+            return Err(UserDataError::Field(format!(
+                "wifi_networks ssid must be 1–32 chars, got '{ssid}'"
+            )));
+        }
+        let password = get("password").map(yaml_to_string).transpose()?;
+        let hidden = get("hidden")
+            .map(|v| yaml_to_bool(v, "hidden"))
+            .transpose()?
+            .unwrap_or(false);
+        let priority = get("priority")
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32)
+            .unwrap_or(0);
+        out.push(WifiNetwork {
+            ssid,
+            password,
+            hidden,
+            priority,
+        });
+    }
+    Ok(out)
+}
+
 /// Parse a `#cloud-config` document from a string.
 ///
 /// The document must begin with the `#cloud-config` header line (comments and
@@ -616,6 +680,12 @@ pub fn parse_cloud_config(text: &str) -> Result<CloudConfig, UserDataError> {
         .network_interfaces
         .as_ref()
         .map(parse_network_interfaces)
+        .transpose()?
+        .unwrap_or_default();
+    cfg.wifi_networks = raw
+        .wifi_networks
+        .as_ref()
+        .map(parse_wifi_networks)
         .transpose()?
         .unwrap_or_default();
     cfg.growpart = raw.growpart.as_ref().map(parse_growpart).transpose()?;
@@ -843,5 +913,54 @@ resizefs:
             cfg.final_message.as_deref(),
             Some("SigmaOS first-boot complete")
         );
+    }
+
+    #[test]
+    fn parses_wifi_networks_wpa() {
+        // Arrange
+        let doc = r#"#cloud-config
+wifi_networks:
+  - ssid: HomeNet
+    password: supersecret
+    hidden: false
+    priority: 10
+"#;
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.wifi_networks.len(), 1);
+        let net = &cfg.wifi_networks[0];
+        assert_eq!(net.ssid, "HomeNet");
+        assert_eq!(net.password.as_deref(), Some("supersecret"));
+        assert!(!net.hidden);
+        assert_eq!(net.priority, 10);
+    }
+
+    #[test]
+    fn parses_wifi_networks_open_hidden() {
+        // Arrange
+        let doc = r#"#cloud-config
+wifi_networks:
+  - ssid: CorpWifi
+    hidden: true
+"#;
+        // Act
+        let cfg = parse_cloud_config(doc).unwrap();
+        // Assert
+        assert_eq!(cfg.wifi_networks.len(), 1);
+        let net = &cfg.wifi_networks[0];
+        assert!(net.password.is_none());
+        assert!(net.hidden);
+        assert_eq!(net.priority, 0);
+    }
+
+    #[test]
+    fn rejects_empty_wifi_ssid() {
+        // Arrange
+        let doc = "#cloud-config\nwifi_networks:\n  - ssid: \"\"\n    password: x\n";
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_err());
     }
 }
