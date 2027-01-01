@@ -4,14 +4,14 @@ tier = 2
 stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "First-boot cloud provisioning — NoCloud datasource, cloud-config modules, per-instance semantics"
+description = "First-boot cloud provisioning — NoCloud + ConfigDrive v2 datasources, cloud-config modules, per-instance semantics; supports OpenStack/Proxmox/QEMU cloud images"
 upstream = []
 
 [contract]
-provides = ["cloud-init", "cloud-config", "nocloud", "first-boot-provisioning", "network-config", "growpart", "resizefs", "ntp-config", "packages-install", "wifi-config", "arm-bootconfig", "rpi-config", "extlinux-config", "uboot-config"]
+provides = ["cloud-init", "cloud-config", "nocloud", "configdrive", "openstack-metadata", "first-boot-provisioning", "network-config", "growpart", "resizefs", "ntp-config", "packages-install", "wifi-config", "arm-bootconfig", "rpi-config", "extlinux-config", "uboot-config"]
 depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test --offline: 66 lib + 5 integration tests green; fmt/clippy clean; modules: cc_packages/cc_ntp/cc_network_config/cc_growpart/cc_resizefs/cc_final_message/cc_wifi/cc_bootconfig covered; bootconfig tests: rpi cmdline.txt+config.txt, extlinux APPEND, uboot uEnv.txt, userdata parser (3 targets, invalid target rejection)"
-next_milestone = "Additional datasources (ConfigDrive, OpenNebula); disk_setup/fs_setup modules"
+test_evidence = "cargo test --offline: 75 lib + 5 integration tests green; fmt/clippy clean; modules: cc_packages/cc_ntp/cc_network_config/cc_growpart/cc_resizefs/cc_final_message/cc_wifi/cc_bootconfig covered; configdrive: probe/meta_data.json/SSH-keys/fallback-version/instance-id-fallback (9 tests); bootconfig tests: rpi cmdline.txt+config.txt, extlinux APPEND, uboot uEnv.txt"
+next_milestone = "OpenNebula datasource; disk_setup/fs_setup modules; configdrive SSH key injection to authorized_keys"

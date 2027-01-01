@@ -1,17 +1,19 @@
 //! SigmaOS-cloud-init — first-boot provisioning engine.
 //!
-//! Implements the cloud-init NoCloud subset SigmaOS needs: `#cloud-config`
-//! user-data parsing, seed-directory datasource discovery, per-module action
-//! planning, per-instance/per-boot frequency semantics, and idempotent apply
-//! through a [`runner::Runner`] abstraction.
+//! Implements the cloud-init NoCloud and ConfigDrive subsets SigmaOS needs:
+//! `#cloud-config` user-data parsing, seed-directory datasource discovery,
+//! per-module action planning, per-instance/per-boot frequency semantics,
+//! and idempotent apply through a [`runner::Runner`] abstraction.
 //!
 //! Design mirrors cloud-init's module pipeline (`cc_*` names) while staying
-//! SigmaOS-native: no Python, no distro datasource zoo — NoCloud seed dirs
-//! and an optional `ds=nocloud;s=` style path are the supported sources.
+//! SigmaOS-native: no Python, no distro datasource zoo — NoCloud seed dirs,
+//! an optional `ds=nocloud;s=` style path, and ConfigDrive v2 (OpenStack/
+//! Proxmox block-device mounts) are the supported sources.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod configdrive;
 pub mod datasource;
 pub mod engine;
 pub mod plan;
