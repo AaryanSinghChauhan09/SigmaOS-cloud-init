@@ -1,6 +1,7 @@
 ## SigmaOS-cloud-init
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-cloud-init — Development Plan
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-cloud-init — Regression Matrix
 - [SIGMAOS-CLOUD-INIT_Wiki](SIGMAOS-CLOUD-INIT_Wiki.md) — SigmaOS-SigmaOS-cloud-init Component Wiki
 
