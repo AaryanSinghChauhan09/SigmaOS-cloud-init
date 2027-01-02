@@ -921,6 +921,18 @@ fn parse_partition_defs(v: &serde_yaml::Value) -> Result<Vec<PartitionDef>, User
             .map(yaml_to_string_vec)
             .transpose()?
             .unwrap_or_default();
+        // Allowlist parted partition flags.
+        for flag in &flags {
+            match flag.as_str() {
+                "boot" | "esp" | "lvm" | "raid" | "swap" | "hidden" | "diag"
+                | "legacy_boot" | "msftdata" | "msftres" | "bls_boot" | "linux-home" => {}
+                other => {
+                    return Err(UserDataError::Field(format!(
+                        "disk_setup: unsupported partition flag '{other}'"
+                    )))
+                }
+            }
+        }
         out.push(PartitionDef {
             num,
             part_type,
@@ -1583,5 +1595,53 @@ wifi_networks:
                 .contains("unsupported filesystem"),
             "expected 'unsupported filesystem' error"
         );
+    }
+
+    #[test]
+    fn disk_setup_rejects_unknown_partition_flag_aaa() {
+        // Arrange — flag is not in the allowlist; could be an injection attempt.
+        let doc = concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /dev/sda:\n",
+            "    table_type: gpt\n",
+            "    partitions:\n",
+            "      - size: 512M\n",
+            "        flags: [inject-me]\n",
+        );
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert — unknown flag must be rejected at parse time, not passed to parted.
+        assert!(res.is_err());
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("unsupported partition flag"),
+            "expected 'unsupported partition flag' error"
+        );
+    }
+
+    #[test]
+    fn disk_setup_accepts_known_partition_flags_aaa() {
+        // Arrange — all known parted flags must parse without error.
+        let doc = concat!(
+            "#cloud-config\n",
+            "disk_setup:\n",
+            "  /dev/sda:\n",
+            "    table_type: gpt\n",
+            "    partitions:\n",
+            "      - size: 512M\n",
+            "        flags: [esp, boot]\n",
+        );
+        // Act
+        let res = parse_cloud_config(doc);
+        // Assert
+        assert!(res.is_ok(), "known flags must be accepted: {:?}", res.err());
+        let cfg = res.unwrap();
+        assert_eq!(cfg.disk_setup.len(), 1);
+        let disk = &cfg.disk_setup[0];
+        let part = &disk.partitions[0];
+        assert!(part.flags.contains(&"esp".to_string()));
+        assert!(part.flags.contains(&"boot".to_string()));
     }
 }
