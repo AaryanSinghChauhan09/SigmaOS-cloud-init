@@ -924,8 +924,8 @@ fn parse_partition_defs(v: &serde_yaml::Value) -> Result<Vec<PartitionDef>, User
         // Allowlist parted partition flags.
         for flag in &flags {
             match flag.as_str() {
-                "boot" | "esp" | "lvm" | "raid" | "swap" | "hidden" | "diag"
-                | "legacy_boot" | "msftdata" | "msftres" | "bls_boot" | "linux-home" => {}
+                "boot" | "esp" | "lvm" | "raid" | "swap" | "hidden" | "diag" | "legacy_boot"
+                | "msftdata" | "msftres" | "bls_boot" | "linux-home" => {}
                 other => {
                     return Err(UserDataError::Field(format!(
                         "disk_setup: unsupported partition flag '{other}'"

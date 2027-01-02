@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! SigmaOS-cloud-init — thin CLI entry point.
 //!
 //! `sigmaos-cloud-init init <seed-dir> [--apply] [--json] [--state-dir DIR]`
