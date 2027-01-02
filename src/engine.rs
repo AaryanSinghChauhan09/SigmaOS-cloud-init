@@ -6,11 +6,13 @@
 //! - All other modules run **per instance** — once per `instance-id`, tracked
 //!   by marker files under the state directory.
 
+use crate::configdrive::ConfigDrive;
 use crate::datasource::instance_id as ds_instance_id;
 use crate::datasource::DataSource;
+use crate::opennebula::OneContext;
 use crate::plan::{Action, ModuleReport};
 use crate::runner::{apply_action, Runner, RunnerError};
-use crate::userdata::{CloudConfig, UserConfig};
+use crate::userdata::{CloudConfig, NetworkInterface, UserConfig};
 use base64::Engine as _;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -71,6 +73,109 @@ impl<'a> Engine<'a> {
             instance_id: ds_instance_id(ds),
             datasource_ssh_keys: ds.ssh_public_keys.clone(),
         }
+    }
+
+    /// Convenience constructor from an OpenNebula [`OneContext`].
+    ///
+    /// Wires the parsed `eth0_address`/`eth0_mask`/`eth0_gateway`/`dhcp_all`
+    /// fields from the context into the engine so that `cc_network_config`
+    /// produces the correct [`Action::ConfigureNetworkInterface`] actions for
+    /// the VM's eth0 interface.
+    ///
+    /// If the context carries a `CloudConfig` (from inline `USERDATA` or a
+    /// `user-data` file), that config is merged with the synthesised network
+    /// interface entry: the network entry takes precedence over any
+    /// `network_interfaces:` entries already present in the user-data.
+    pub fn for_one_context(
+        runner: &'a mut dyn Runner,
+        ctx: &OneContext,
+        state_dir: PathBuf,
+    ) -> (Self, CloudConfig) {
+        let instance_id = ctx.instance_id();
+
+        // Build a base CloudConfig — either from the inline cloud-config or empty.
+        let mut cfg = ctx.config.clone().unwrap_or_else(|| CloudConfig {
+            hostname: ctx.hostname.clone(),
+            ..Default::default()
+        });
+
+        // Set hostname from context if not already in the cloud-config.
+        if cfg.hostname.is_none() {
+            if let Some(h) = &ctx.hostname {
+                cfg.hostname = Some(h.clone());
+            }
+        }
+
+        // Synthesise the eth0 network_interfaces entry from OpenNebula context vars.
+        let eth0_iface = one_context_network_interface(ctx);
+
+        // Prepend the synthesised eth0 entry; drop any prior eth0 entry from
+        // user-data so the OpenNebula context is authoritative for eth0.
+        cfg.network_interfaces.retain(|i| i.interface != "eth0");
+        cfg.network_interfaces.insert(0, eth0_iface);
+
+        let engine = Self {
+            runner,
+            state_dir,
+            instance_id,
+            datasource_ssh_keys: ctx.ssh_public_keys.clone(),
+        };
+        (engine, cfg)
+    }
+
+    /// Convenience constructor from a ConfigDrive v2 datasource.
+    ///
+    /// Wires `meta.ssh_keys` from the ConfigDrive `meta_data.json` into
+    /// `datasource_ssh_keys` so that `cc_ssh_inject_keys` injects them into
+    /// the first non-default user's `authorized_keys` on first boot.
+    ///
+    /// Returns the engine and the effective `CloudConfig` (from `user_data`
+    /// if present, else an empty config with the hostname set from meta-data).
+    pub fn for_configdrive(
+        runner: &'a mut dyn Runner,
+        cd: &ConfigDrive,
+        state_dir: PathBuf,
+    ) -> (Self, CloudConfig) {
+        let instance_id = cd.meta.instance_id.clone().unwrap_or_else(|| {
+            // Stable fallback: FNV-1a of the root path.
+            let mut h: u64 = 0xcbf29ce484222325u64;
+            for b in cd.root.to_string_lossy().as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3u64);
+            }
+            format!("configdrive-{h:016x}")
+        });
+
+        // Build the effective CloudConfig from user_data if present,
+        // else an empty config carrying the hostname hint.
+        let mut cfg = cd.config.clone().unwrap_or_else(|| CloudConfig {
+            hostname: cd.meta.hostname.clone(),
+            ..Default::default()
+        });
+
+        // Fill in hostname from meta-data if the cloud-config left it blank.
+        if cfg.hostname.is_none() {
+            if let Some(h) = &cd.meta.hostname {
+                cfg.hostname = Some(h.clone());
+            }
+        }
+
+        // Extract SSH public keys from meta_data.json public_keys map.
+        let datasource_ssh_keys: Vec<String> = cd
+            .meta
+            .ssh_keys
+            .iter()
+            .map(|k| k.public_key.clone())
+            .filter(|k| !k.is_empty())
+            .collect();
+
+        let engine = Self {
+            runner,
+            state_dir,
+            instance_id,
+            datasource_ssh_keys,
+        };
+        (engine, cfg)
     }
 
     fn module_marker(&self, module: &str) -> PathBuf {
@@ -462,6 +567,62 @@ type ModulePlan = (&'static str, Vec<Action>, Option<String>);
 /// Reduce an fqdn/hostname to its short form for `/etc/hostname`.
 fn short_hostname(name: &str) -> String {
     name.split('.').next().unwrap_or(name).to_string()
+}
+
+/// Build a [`NetworkInterface`] for `eth0` from an OpenNebula [`OneContext`].
+///
+/// When `ctx.dhcp_all` is true, the address is `"dhcp"` regardless of any
+/// static IP fields.  When `ctx.eth0_address` is set, the address is the
+/// CIDR/static IP value.  When neither is present, the address defaults to
+/// `"dhcp"`.
+///
+/// The subnet mask is appended to the address as a CIDR prefix when the
+/// address is a bare dotted-decimal and `eth0_mask` is also set (e.g.
+/// `"192.168.1.10"` + `"255.255.255.0"` becomes `"192.168.1.10/24"`).
+fn one_context_network_interface(ctx: &OneContext) -> NetworkInterface {
+    let address = if ctx.dhcp_all {
+        "dhcp".to_string()
+    } else if let Some(ref ip) = ctx.eth0_address {
+        // If the address is already CIDR (contains '/') leave it alone;
+        // otherwise try to compute the prefix length from the mask.
+        if ip.contains('/') {
+            ip.clone()
+        } else if let Some(ref mask) = ctx.eth0_mask {
+            let prefix = mask_to_prefix(mask);
+            format!("{ip}/{prefix}")
+        } else {
+            ip.clone()
+        }
+    } else {
+        "dhcp".to_string()
+    };
+
+    NetworkInterface {
+        interface: "eth0".to_string(),
+        address,
+        gateway: ctx.eth0_gateway.clone(),
+        nameservers: ctx.nameservers.clone(),
+    }
+}
+
+/// Convert a dotted-decimal subnet mask or CIDR prefix string to a prefix length.
+///
+/// `"255.255.255.0"` → `"24"`, `"24"` → `"24"`, invalid → `"0"`.
+fn mask_to_prefix(mask: &str) -> String {
+    // If already numeric (CIDR prefix), return as-is.
+    if let Ok(n) = mask.parse::<u8>() {
+        return n.to_string();
+    }
+    // Otherwise treat as dotted-decimal.
+    let parts: Vec<u8> = mask
+        .split('.')
+        .filter_map(|p| p.parse::<u8>().ok())
+        .collect();
+    if parts.len() != 4 {
+        return "0".to_string();
+    }
+    let bits: u32 = parts.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
+    bits.count_ones().to_string()
 }
 
 /// Build the action list for one user entry (cloud-init `cc_users_groups`
@@ -1143,6 +1304,322 @@ mod tests {
         assert!(
             ds_pos < gp_pos,
             "cc_disk_setup (pos {ds_pos}) must precede cc_growpart (pos {gp_pos})"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
+#[cfg(test)]
+mod one_context_tests {
+    use super::*;
+    use crate::opennebula::OneContext;
+    use crate::runner::FakeRunner;
+
+    fn fake_one_context(
+        ip: Option<&str>,
+        mask: Option<&str>,
+        gateway: Option<&str>,
+        dhcp: bool,
+        dns: &[&str],
+    ) -> OneContext {
+        OneContext {
+            instance_id: Some("one-test-id".to_string()),
+            hostname: Some("test-vm".to_string()),
+            ssh_public_keys: Vec::new(),
+            username: None,
+            config: None,
+            nameservers: dns.iter().map(|s| s.to_string()).collect(),
+            eth0_address: ip.map(str::to_string),
+            eth0_mask: mask.map(str::to_string),
+            eth0_gateway: gateway.map(str::to_string),
+            dhcp_all: dhcp,
+            raw: Default::default(),
+            root: std::path::PathBuf::from("/fake/context"),
+        }
+    }
+
+    fn tmpstate(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "ci-one-ctx-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn for_one_context_static_ip_produces_cidr_aaa() {
+        // Arrange: static IP + dotted-decimal mask
+        let ctx = fake_one_context(
+            Some("192.168.1.10"),
+            Some("255.255.255.0"),
+            Some("192.168.1.1"),
+            false,
+            &["8.8.8.8"],
+        );
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("static");
+        // Act
+        let (_, cfg) = Engine::for_one_context(&mut runner, &ctx, state.clone());
+        // Assert
+        assert_eq!(cfg.network_interfaces.len(), 1);
+        let iface = &cfg.network_interfaces[0];
+        assert_eq!(iface.interface, "eth0");
+        assert_eq!(iface.address, "192.168.1.10/24");
+        assert_eq!(iface.gateway.as_deref(), Some("192.168.1.1"));
+        assert_eq!(iface.nameservers, vec!["8.8.8.8"]);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_one_context_dhcp_all_overrides_ip_aaa() {
+        // Arrange: NETWORK=YES (dhcp_all) even when ETH0_IP is set
+        let ctx = fake_one_context(
+            Some("10.0.0.5"),
+            None,
+            Some("10.0.0.1"),
+            true, // dhcp_all overrides
+            &[],
+        );
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("dhcp");
+        // Act
+        let (_, cfg) = Engine::for_one_context(&mut runner, &ctx, state.clone());
+        // Assert
+        let iface = &cfg.network_interfaces[0];
+        assert_eq!(iface.address, "dhcp");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_one_context_no_ip_defaults_to_dhcp_aaa() {
+        // Arrange: no IP fields at all
+        let ctx = fake_one_context(None, None, None, false, &[]);
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("noip");
+        // Act
+        let (_, cfg) = Engine::for_one_context(&mut runner, &ctx, state.clone());
+        // Assert
+        let iface = &cfg.network_interfaces[0];
+        assert_eq!(iface.address, "dhcp");
+        assert!(iface.gateway.is_none());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_one_context_already_cidr_address_not_doubled_aaa() {
+        // Arrange: ETH0_IP is already in CIDR form (should not double-suffix)
+        let ctx = fake_one_context(Some("10.10.10.5/24"), None, None, false, &[]);
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("cidr");
+        // Act
+        let (_, cfg) = Engine::for_one_context(&mut runner, &ctx, state.clone());
+        // Assert
+        assert_eq!(cfg.network_interfaces[0].address, "10.10.10.5/24");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_one_context_user_data_eth0_replaced_by_context_aaa() {
+        // Arrange: OneContext with a CloudConfig that already has an eth0 entry
+        use crate::userdata::parse_cloud_config;
+        let inner_cfg = parse_cloud_config(
+            "#cloud-config\nnetwork_interfaces:\n  - interface: eth0\n    address: 1.2.3.4\n",
+        )
+        .unwrap();
+        let ctx = OneContext {
+            instance_id: Some("one-override".to_string()),
+            hostname: Some("vm".to_string()),
+            ssh_public_keys: Vec::new(),
+            username: None,
+            config: Some(inner_cfg),
+            nameservers: Vec::new(),
+            eth0_address: Some("192.168.99.5".to_string()),
+            eth0_mask: Some("255.255.0.0".to_string()),
+            eth0_gateway: Some("192.168.99.1".to_string()),
+            dhcp_all: false,
+            raw: Default::default(),
+            root: std::path::PathBuf::from("/fake"),
+        };
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("override");
+        // Act
+        let (_, cfg) = Engine::for_one_context(&mut runner, &ctx, state.clone());
+        // Assert: context overwrites the user-data eth0
+        assert_eq!(cfg.network_interfaces.len(), 1);
+        let iface = &cfg.network_interfaces[0];
+        assert_eq!(iface.address, "192.168.99.5/16");
+        assert_eq!(iface.gateway.as_deref(), Some("192.168.99.1"));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn mask_to_prefix_converts_dotted_decimal_aaa() {
+        assert_eq!(mask_to_prefix("255.255.255.0"), "24");
+        assert_eq!(mask_to_prefix("255.255.0.0"), "16");
+        assert_eq!(mask_to_prefix("255.0.0.0"), "8");
+        assert_eq!(mask_to_prefix("255.255.255.128"), "25");
+    }
+
+    #[test]
+    fn mask_to_prefix_passthrough_numeric_aaa() {
+        assert_eq!(mask_to_prefix("24"), "24");
+        assert_eq!(mask_to_prefix("16"), "16");
+    }
+
+    #[test]
+    fn for_one_context_engine_instance_id_from_context_aaa() {
+        // Arrange
+        let ctx = fake_one_context(None, None, None, true, &[]);
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("iid");
+        // Act
+        let (engine, _) = Engine::for_one_context(&mut runner, &ctx, state.clone());
+        // Assert
+        assert_eq!(engine.instance_id, "one-test-id");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_configdrive_wires_ssh_keys_from_meta_data_aaa() {
+        use crate::configdrive::{MetaData, SshKey};
+        use std::path::PathBuf;
+        // Arrange: a ConfigDrive with SSH keys in meta_data.json
+        let cd = crate::configdrive::ConfigDrive {
+            meta: MetaData {
+                instance_id: Some("cd-test-id".to_string()),
+                hostname: Some("cd-host".to_string()),
+                ssh_keys: vec![
+                    SshKey {
+                        name: "default".to_string(),
+                        public_key: "ssh-ed25519 AAAA testkey".to_string(),
+                    },
+                    SshKey {
+                        name: "extra".to_string(),
+                        public_key: "ssh-rsa BBBB testkey2".to_string(),
+                    },
+                ],
+                extra: Default::default(),
+            },
+            config: None,
+            root: PathBuf::from("/mnt/configdrive"),
+        };
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("cd-ssh");
+        // Act
+        let (engine, cfg) = Engine::for_configdrive(&mut runner, &cd, state.clone());
+        // Assert — SSH keys wired in; instance-id and hostname taken from meta
+        assert_eq!(engine.instance_id, "cd-test-id");
+        assert_eq!(
+            engine.datasource_ssh_keys,
+            vec!["ssh-ed25519 AAAA testkey", "ssh-rsa BBBB testkey2"]
+        );
+        assert_eq!(cfg.hostname, Some("cd-host".to_string()));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_configdrive_empty_ssh_keys_when_none_in_meta_aaa() {
+        use crate::configdrive::MetaData;
+        use std::path::PathBuf;
+        // Arrange: a ConfigDrive with no SSH keys in meta_data
+        let cd = crate::configdrive::ConfigDrive {
+            meta: MetaData {
+                instance_id: Some("cd-nk-id".to_string()),
+                hostname: None,
+                ssh_keys: vec![],
+                extra: Default::default(),
+            },
+            config: None,
+            root: PathBuf::from("/mnt/configdrive"),
+        };
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("cd-nokey");
+        // Act
+        let (engine, _cfg) = Engine::for_configdrive(&mut runner, &cd, state.clone());
+        // Assert
+        assert!(engine.datasource_ssh_keys.is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_configdrive_instance_id_fallback_when_none_aaa() {
+        use crate::configdrive::MetaData;
+        use std::path::PathBuf;
+        // Arrange: no instance_id in meta
+        let cd = crate::configdrive::ConfigDrive {
+            meta: MetaData {
+                instance_id: None,
+                hostname: None,
+                ssh_keys: vec![],
+                extra: Default::default(),
+            },
+            config: None,
+            root: PathBuf::from("/mnt/cd-fallback"),
+        };
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("cd-fallback");
+        // Act
+        let (engine, _cfg) = Engine::for_configdrive(&mut runner, &cd, state.clone());
+        // Assert — fallback id starts with "configdrive-"
+        assert!(
+            engine.instance_id.starts_with("configdrive-"),
+            "expected configdrive- prefix, got: {}",
+            engine.instance_id
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn for_configdrive_ssh_inject_plan_produces_actions_aaa() {
+        use crate::configdrive::{MetaData, SshKey};
+        use crate::plan::Action;
+        use crate::userdata::parse_cloud_config;
+        use std::path::PathBuf;
+        // Arrange: ConfigDrive with one SSH key and a cloud-config with a user
+        let cc = parse_cloud_config(
+            "#cloud-config\nhostname: cdhost\nusers:\n  - name: cduser\n    sudo: ALL=(ALL) NOPASSWD:ALL\n",
+        )
+        .unwrap();
+        let cd = crate::configdrive::ConfigDrive {
+            meta: MetaData {
+                instance_id: Some("cd-inject-id".to_string()),
+                hostname: Some("cdhost".to_string()),
+                ssh_keys: vec![SshKey {
+                    name: "default".to_string(),
+                    public_key: "ssh-ed25519 AAAA injected-key".to_string(),
+                }],
+                extra: Default::default(),
+            },
+            config: Some(cc),
+            root: PathBuf::from("/mnt/configdrive-inject"),
+        };
+        let mut runner = FakeRunner::new();
+        let state = tmpstate("cd-inject");
+        // Act
+        let (mut engine, cfg) = Engine::for_configdrive(&mut runner, &cd, state.clone());
+        let reports = engine.plan(&cfg).unwrap();
+        // Assert — cc_ssh_inject_keys produces at least one InjectSshKeys action
+        let inject_report = reports
+            .iter()
+            .find(|r| r.module == "cc_ssh_inject_keys")
+            .expect("cc_ssh_inject_keys module missing");
+        let has_inject = inject_report.actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::InjectSshKeys {
+                    public_keys,
+                    ..
+                } if public_keys.contains(&"ssh-ed25519 AAAA injected-key".to_string())
+            )
+        });
+        assert!(
+            has_inject,
+            "expected InjectSshKeys action with configdrive key"
         );
         let _ = std::fs::remove_dir_all(&state);
     }

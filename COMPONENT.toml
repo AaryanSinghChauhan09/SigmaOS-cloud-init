@@ -4,14 +4,14 @@ tier = 2
 stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "First-boot cloud provisioning — NoCloud + ConfigDrive v2 datasources, cloud-config modules, per-instance semantics; supports OpenStack/Proxmox/QEMU cloud images"
+description = "First-boot cloud provisioning — NoCloud + ConfigDrive v2 + OpenNebula datasources, cloud-config modules, per-instance semantics; supports OpenStack/Proxmox/QEMU/OpenNebula cloud images and bare-metal VMs"
 upstream = []
 
 [contract]
-provides = ["cloud-init", "cloud-config", "nocloud", "configdrive", "openstack-metadata", "first-boot-provisioning", "network-config", "growpart", "resizefs", "ntp-config", "packages-install", "wifi-config", "arm-bootconfig", "rpi-config", "extlinux-config", "uboot-config", "disk-setup", "fs-setup", "ssh-key-injection"]
+provides = ["cloud-init", "cloud-config", "nocloud", "configdrive", "openstack-metadata", "opennebula-datasource", "first-boot-provisioning", "network-config", "growpart", "resizefs", "ntp-config", "packages-install", "wifi-config", "arm-bootconfig", "rpi-config", "extlinux-config", "uboot-config", "disk-setup", "fs-setup", "ssh-key-injection"]
 depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test --offline: 102 lib + 5 integration tests green; fmt/clippy clean; modules: cc_packages/cc_ntp/cc_network_config/cc_growpart/cc_resizefs/cc_final_message/cc_wifi/cc_bootconfig/cc_disk_setup/cc_fs_setup/cc_ssh_inject_keys covered; configdrive: probe/meta_data.json/SSH-keys/fallback-version/instance-id-fallback (9 tests); bootconfig: rpi cmdline.txt+config.txt, extlinux APPEND, uboot uEnv.txt; disk_setup: parted GPT/MBR mklabel+mkpart, overwrite guard; fs_setup: mkfs.ext4/btrfs/xfs/vfat/swap; cc_ssh_inject_keys: datasource SSH key injection into authorized_keys (dedup, invalid-username guard, fallback to 'ubuntu' user, noop on empty keys); datasource: ssh_public_keys field captures public-keys from NoCloud meta-data"
-next_milestone = "OpenNebula datasource; configdrive cc_ssh_inject_keys uses ConfigDrive MetaData.ssh_keys"
+test_evidence = "cargo test --offline: 135 lib + 5 integration tests green; fmt/clippy clean; OpenNebula datasource: context.sh parse (double/single/unquoted/escape/comments/invalid-key), unquote_sh, probe (basic/ssh-key/authorized-keys-merge/inline-USERDATA/user-data-file/eth0-static/not-one-context/instance-id-fallback/no-cloud-config/dhcp-false) — 14 new tests; modules: cc_packages/cc_ntp/cc_network_config/cc_growpart/cc_resizefs/cc_final_message/cc_wifi/cc_bootconfig/cc_disk_setup/cc_fs_setup/cc_ssh_inject_keys covered; configdrive: probe/meta_data.json/SSH-keys/fallback-version/instance-id-fallback (9 tests); bootconfig: rpi cmdline.txt+config.txt, extlinux APPEND, uboot uEnv.txt; disk_setup: parted GPT/MBR mklabel+mkpart, overwrite guard; fs_setup: mkfs.ext4/btrfs/xfs/vfat/swap; cc_ssh_inject_keys: datasource SSH key injection into authorized_keys (dedup, invalid-username guard, fallback to 'ubuntu' user, noop on empty keys); Engine::for_configdrive: ssh-key wiring from ConfigDrive meta_data.json (4 tests: keys present, empty-key noop, instance-id fallback, plan-produces-InjectSshKeys action); CLI configdrive subcommand added"
+next_milestone = "piuparts install/upgrade/purge verification in debian:trixie chroot; add debian/tests/control DEP-8 smoke tests"

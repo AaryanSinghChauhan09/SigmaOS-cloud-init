@@ -17,8 +17,10 @@
 
 ## Gaps to Fill for Full Debian Distribution Parity
 
-- [ ] **Eliminate `unsafe` FFI/raw-pointer usage:** Refactor `unsafe` blocks in `src/` to safe `std`/`rustix`/`nix` abstractions and enforce `#![forbid(unsafe_code)]` at crate roots.
-- [ ] **Clean-room `piuparts` & `autopkgtest` (DEP-8):** Verify install -> upgrade -> purge lifecycle in a clean `debian:trixie` chroot (`piuparts`) and add `debian/tests/control` smoke tests.
+- [x] **Memory safety:** `#![forbid(unsafe_code)]` enforced at the crate root (`src/lib.rs`). No unsafe blocks in source — the stale gap entry is resolved.
+- [x] **OpenNebula `cc_network_config` integration:** Parsed `OneContext` fields (`ETH0_IP`, `ETH0_MASK`, `ETH0_GATEWAY`, `ETH0_DNS`, `ETH0_DHCP`) are wired into the network-config module engine via `Engine::for_one_context`; static IP configuration works on OpenNebula/Proxmox VMs.
+- [x] **ConfigDrive `cc_ssh_inject_keys` uses MetaData:** `Engine::for_configdrive` constructor added — extracts `ssh_keys` from ConfigDrive `meta_data.json` and wires them into `datasource_ssh_keys` so `cc_ssh_inject_keys` injects them into `authorized_keys` on first boot. CLI gains `configdrive <mount-dir>` subcommand. Four new tests: ssh-key wiring, empty-key noop, instance-id fallback, plan-produces-inject-action.
+- [ ] **Clean-room `piuparts` & `autopkgtest` (DEP-8):** Verify install → upgrade → purge lifecycle in a clean `debian:trixie` chroot (`piuparts`) and add `debian/tests/control` smoke tests.
 - [ ] **Reproducible build & multiarch parity:** Verify deterministic output with pinned `SOURCE_DATE_EPOCH` and cross-build parity for both `amd64` and `arm64`.
 
 ## References

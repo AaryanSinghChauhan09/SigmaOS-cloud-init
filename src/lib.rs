@@ -16,12 +16,17 @@
 pub mod configdrive;
 pub mod datasource;
 pub mod engine;
+pub mod opennebula;
 pub mod plan;
 pub mod runner;
 pub mod userdata;
 
+pub use configdrive::{
+    probe as probe_configdrive, ConfigDrive, ConfigDriveError, MetaData, SshKey,
+};
 pub use datasource::{probe as probe_datasource, DataSource, DataSourceError};
 pub use engine::{Engine, EngineError};
+pub use opennebula::{probe as probe_opennebula, OneContext, OneError};
 pub use plan::{plan_json, plan_text, Action, ModuleReport};
 pub use runner::{apply_action, FakeRunner, Runner, RunnerError, SysRunner};
 pub use userdata::{
